@@ -242,9 +242,10 @@ export async function waitForHeightAfterSync (
   minHeight: number,
   { timeoutMs = kvHeightTimings.waitMs, signal }: HeightWaitOptions = {}
 ): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs
+  // Monotonic, so that a change of the system clock can't stretch or cut the budget
+  const deadline = performance.now() + timeoutMs
   if (!(await waitForSyncEnd(ctx, contractID, { timeoutMs, signal }))) return false
   return waitForHeight(ctx, contractID, minHeight, {
-    timeoutMs: Math.max(0, deadline - Date.now()), signal
+    timeoutMs: Math.max(0, deadline - performance.now()), signal
   })
 }
