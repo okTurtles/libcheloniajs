@@ -618,7 +618,7 @@ describe('chelonia/kv/set', () => {
         }).catch((e: unknown) => e), `kv/set (${source.label}, ${status})`)
         const label = `${source.label}, ${status}: ${String(e)}`
         assert.ok(isKvConflict(e), label)
-        assert.match(e.message, /got a conflict whose value can't be read$/, label)
+        assert.match(e.message, /got a server value that can't be read$/, label)
         assert.deepStrictEqual([onconflictCalls, calls], [0, source.requests], label)
       }
     }
@@ -650,7 +650,7 @@ describe('chelonia/kv/set', () => {
         ' ran out of attempts resolving conflicts', { etag: 'etag-1' }],
       [{ x: 1 }, { maxAttempts: 2, onconflict: merge },
         () => new Response('not json', { status: 412, headers: { etag: 'etag-1' } }),
-        " got a conflict whose value can't be read", { etag: 'etag-1' }]
+        " got a server value that can't be read", { etag: 'etag-1' }]
     ]
     for (const [data, options, respond, message, cause] of cases) {
       let n = 0

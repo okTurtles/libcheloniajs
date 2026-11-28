@@ -7,7 +7,7 @@ import type { KvConflictCause } from './types.js'
 
 // Thrown by the low-level `chelonia/kv/set` primitive when the
 // conflict-retry loop exhausts `maxAttempts`, on a 412 without
-// `onconflict`, or on a conflict value that can't be read (`reason`).
+// `onconflict`, or on a server value that can't be read (`reason`).
 // `chelonia/kv/update`, `clear` and `queuedSet` catch this and remap it to
 // the public `ChelErrorKvConflict`.
 //
@@ -32,7 +32,7 @@ export function isKvMaxAttempts (e: unknown): e is Error & {
 
 const KV_CONFLICT_TEXT: Record<KvMaxAttemptsReason, string> = {
   attempts: 'ran out of attempts resolving conflicts',
-  unreadable: "got a conflict whose value can't be read",
+  unreadable: "got a server value that can't be read",
   'no-onconflict': 'got a conflict, and no onconflict handler was provided'
 }
 
