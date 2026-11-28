@@ -3129,8 +3129,9 @@ export default sbp('sbp/selectors/register', {
     let attemptsLeft = maxAttempts ?? 3
     let staleStampRetries = 0
     let syncedAfterConflict = false
+    const url = kvUrl(this, contractID, key)
     const signal = sessionSignal(this, callerSignal)
-    const get = () => fetchKv(this, contractID, key, signal)
+    const get = () => fetchKv(this, url, contractID, signal)
     const isPreconditionFailed = (response: Response) => response.status === 412
     const conflictError = (
       reason: KvMaxAttemptsReason, value: KvServerValue | undefined, response: Response
@@ -3233,7 +3234,7 @@ export default sbp('sbp/selectors/register', {
         const message = outputEncryptedOrUnencryptedMessage.call(this, {
           contractID, innerSigningKeyId, encryptionKeyId, signingKeyId, data, meta: key
         })
-        const response = await kvRequest(this, contractID, key, {
+        const response = await kvRequest(this, url, {
           headers: new Headers([
             ['authorization', buildShelterAuthorizationHeader.call(this, contractID)],
             ['if-match', ifMatch || '""']
@@ -3324,7 +3325,7 @@ export default sbp('sbp/selectors/register', {
     let response: Response
     let body: unknown
     try {
-      response = await fetchKv(this, contractID, key, signal)
+      response = await fetchKv(this, kvUrl(this, contractID, key), contractID, signal)
       if (response.ok) {
         body = await response.json().catch((e: unknown) => {
           // An aborted body errors with the abort reason as is too (see `kvRequest`)
@@ -3455,15 +3456,14 @@ const kvUrl = (ctx: CheloniaContext, contractID: string, key: string) =>
 // `fetch` rejects with the abort reason as is, even one that isn't an `Error`
 const kvRequest = (
   ctx: CheloniaContext,
-  contractID: string,
-  key: string,
+  url: string,
   init: { headers: Headers; method?: string; body?: string; signal: AbortSignal }
-): Promise<Response> => ctx.config.fetch(kvUrl(ctx, contractID, key), init).catch((e: unknown) => {
+): Promise<Response> => ctx.config.fetch(url, init).catch((e: unknown) => {
   throw init.signal.aborted ? abortReason(init.signal) : e
 })
 
-const fetchKv = (ctx: CheloniaContext, contractID: string, key: string, signal: AbortSignal) =>
-  kvRequest(ctx, contractID, key, {
+const fetchKv = (ctx: CheloniaContext, url: string, contractID: string, signal: AbortSignal) =>
+  kvRequest(ctx, url, {
     headers: new Headers([['authorization', buildShelterAuthorizationHeader.call(ctx, contractID)]]),
     signal
   })

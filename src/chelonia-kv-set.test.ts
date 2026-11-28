@@ -886,6 +886,45 @@ describe('chelonia/kv/set', () => {
         ['4', 'etag-1', { x: 2 }]]
     )
   })
+
+  it('keeps the relay URL it started with when connectionURL changes during the call', async () => {
+    const { contractID, signingKeyId, signingKey } = setupContract()
+    const value = () => Response.json(signValue(signingKey, 'settings', { x: 9 }, '1'), {
+      headers: { etag: 'etag-1' }
+    })
+    const paths: [string, JSONType | undefined, (n: number) => Response, string[]][] = [
+      ["a body-less 412's recovery GET and retry", { x: 1 }, (n) =>
+        [conflict(), value()][n] ?? accepted(), ['POST', 'GET', 'POST']],
+      ['a fetch-first GET and its POST', undefined, (n) => n ? accepted() : value(),
+        ['GET', 'POST']],
+      ["a 409's re-signed POST", { x: 1 }, (n) => {
+        if (n) return accepted()
+        setLocalHeight(contractID, 2)
+        return staleStamp()
+      }, ['POST', 'POST']]
+    ]
+    for (const [label, data, respond, methods] of paths) {
+      const requests: string[] = []
+      sbp('chelonia/configure', {
+        connectionURL: 'https://a.test',
+        fetch: async (url: string, init?: FetchInit) => {
+          requests.push(`${init?.method ?? 'GET'} ${url}`)
+          if (requests.length === 1) {
+            await sbp('chelonia/configure', { connectionURL: 'https://b.test' })
+          }
+          return respond(requests.length - 1)
+        }
+      } as Partial<CheloniaConfig>)
+      await within(sbp('chelonia/kv/set', contractID, 'settings', data, {
+        signingKeyId, onconflict: merge
+      }), `kv/set (${label})`)
+      assert.deepStrictEqual(
+        requests,
+        methods.map((method) => `${method} https://a.test/kv/${contractID}/settings`),
+        label
+      )
+    }
+  })
 })
 
 describe('chelonia/kv/get', () => {
