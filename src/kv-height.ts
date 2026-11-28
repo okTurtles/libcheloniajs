@@ -35,9 +35,13 @@ export function readHeightStamp (
   const stamp = (serializedData as { height?: unknown } | null | undefined)?.height
   const height = typeof stamp === 'string' && CANONICAL_HEIGHT.test(stamp) ? Number(stamp) : stamp
   if (typeof height === 'number' && Number.isSafeInteger(height) && height >= 0) return height
-  throw new ErrorClass(
-    `[chelonia] Invalid height stamp ${String(JSON.stringify(stamp)).slice(0, 32)}`
-  )
+  let shown: string
+  try {
+    shown = String(JSON.stringify(stamp))
+  } catch {
+    shown = typeof stamp
+  }
+  throw new ErrorClass(`[chelonia] Invalid height stamp ${shown.slice(0, 32)}`)
 }
 
 export function localHeight (ctx: CheloniaContext, contractID: string): number | undefined {

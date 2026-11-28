@@ -1049,6 +1049,22 @@ describe('height stamps of detached messages', () => {
     }
   })
 
+  // From JavaScript callers only: JSON has no such values
+  it('rejects stamps that JSON.stringify throws on with ChelErrorInvalidMessageHeight', () => {
+    const { contractID, signingKey } = setupContract()
+    setLocalHeight(contractID, 20)
+    const circular: Record<string, unknown> = {}
+    circular.self = circular
+    const throwing = { toJSON () { throw new Error('toJSON') } }
+    for (const height of [1n, circular, throwing]) {
+      assert.throws(
+        () => parse(contractID, signValue(signingKey, 'settings', { x: 1 }, height)),
+        isGenericHeightError,
+        `stamp ${typeof height}`
+      )
+    }
+  })
+
   it("doesn't let a revoked key into its key window with a non-canonical stamp", () => {
     const { contractID } = setupContract()
     const revokedKey = keygen(EDWARDS25519SHA512BATCH)
