@@ -15,12 +15,14 @@ import { after, afterEach, before, describe, it } from 'node:test'
 import './chelonia.js'
 import './internals.js'
 import type { SPMessage } from './SPMessage.js'
+import { isKvHeightAhead } from './errors.js'
 import { ChelErrorKvMaxAttempts } from './internal-errors.js'
 import { REQUEST_TYPE } from './pubsub/index.js'
 import type { PubSubClient } from './pubsub/index.js'
 import {
   captureConsole, connectChelonia, createFakePubsubServer, createFakeRelay, handledEvents,
-  keepQueueBusy, kvConflict, localHeight, retainedContract, staleContract, subscribed, waitFor
+  keepQueueBusy, kvConflict, localHeight, loseInPubsub, retainedContract, staleContract, subscribed,
+  waitFor
 } from './pubsub/test-harness.js'
 import type { RelayRequest, TestContract } from './pubsub/test-harness.js'
 import { within } from './test-utils.js'
@@ -212,6 +214,38 @@ describe('kv/set when syncing does not help', () => {
     assert.ok(result.error instanceof ChelErrorKvMaxAttempts, describeError(result.error))
     assert.deepEqual(result.statuses, [412, 412])
     assert.equal(result.syncs, 0)
+  })
+
+  it('syncs at most once per call', async () => {
+    const { contract } = await staleContract(relay, pubsub)
+    let writes = 0
+    // The contract advances again before the second write, and pubsub misses it
+    relay.onRequest = (request) => {
+      if (!isKvWrite(request) || ++writes !== 2) return undefined
+      loseInPubsub(pubsub, contract.contractID)
+      relay.postAction(contract, { text: 'another reply' })
+      return undefined
+    }
+    const result = await kvSet(contract, { messageHash: 'x' }, { heightWaitMs: 0 })
+    assert.ok(isKvHeightAhead(result.error), describeError(result.error))
+    assert.deepEqual(result.statuses, [409, 409])
+    assert.equal(result.syncs, 1)
+  })
+
+  it('keeps the outcome when the sync fails, and logs it', async () => {
+    const contract = await retainedContract(relay, pubsub)
+    const logged = logs.fromNow()
+    relay.onRequest = (request) => {
+      if (isKvWrite(request)) return kvConflict()
+      if (request.path === `/latestHEADinfo/${contract.contractID}`) {
+        return new Response('', { status: 500 })
+      }
+    }
+    const result = await kvSet(contract, { messageHash: 'x' }, { heightWaitMs: 0 })
+    assert.ok(isKvHeightAhead(result.error), describeError(result.error))
+    assert.deepEqual(result.statuses, [409])
+    assert.equal(result.syncs, 1)
+    assert.equal(logged.grep(/\[kv\/set\] .*sync/).length, 1)
   })
 })
 
