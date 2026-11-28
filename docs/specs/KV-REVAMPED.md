@@ -340,8 +340,9 @@ without calling `onconflict`. `onconflict` receives `currentStatus`,
 no passive height wait runs (the backoff and `409` waits still do),
 `onconflict` also receives `ahead` / `malformed` values, and running
 out of attempts on one is a conflict. A conflict's `.cause`
-(`KvConflictCause`) describes the last `412` only: `{ currentStatus?,
-currentData? (present / absent), requiredHeight? (ahead), etag }`,
+(`KvConflictCause`) describes the last `412` only (or a fetch-first
+GET it can't read): `{ currentStatus?, currentData? (present / absent),
+requiredHeight? (ahead), etag }`,
 only `etag` if the body can't be read, the recovery GET failed, or a
 `present` value's decode fails. Raw `kv/set`
 throws the internal `ChelErrorKvMaxAttempts`; the slot writes rethrow

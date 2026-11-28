@@ -82,7 +82,7 @@ wrapped in your own errors.
 
 | Error | Predicate | Meaning |
 |---|---|---|
-| `ChelErrorKvHeightAhead` | `isKvHeightAhead` | The value (or the server) needs a contract height not reached locally; syncing the contract helps. `kvHeightAheadCause(e)` gives its `KvHeightAheadCause` (`requiredHeight`, `exact`, `localHeight`, `etag`, `httpStatus`). |
+| `ChelErrorKvHeightAhead` | `isKvHeightAhead` | The value (or the server) needed a contract height not reached locally; the message says whether to sync the contract, wait for a running sync, or just retry. `kvHeightAheadCause(e)` gives its `KvHeightAheadCause` (`requiredHeight`, `exact`, `localHeight`, `etag`, `httpStatus`). |
 | `ChelErrorKvHeightMalformed` | `isKvHeightMalformed` | The value's height stamp is missing or invalid: it can never be verified, and syncing doesn't help. Overwrite it (`chelonia/kv/clear`). |
 | `ChelErrorKvConflict` | `isKvConflict` | A write ran out of attempts on `412` conflicts, got a `412` without `onconflict`, or got a conflict value it can't read. Also matches the internal error raw `chelonia/kv/set` throws ([details](#raw-kvget-and-kvset)). |
 
@@ -116,8 +116,8 @@ undefined, in the first GET) ends the call at once with its conflict
 error (`isKvConflict`), whatever the attempts left. That error's
 `.cause` (`KvConflictCause`) describes the server value of the last
 `412`, or of that GET. For a `412` with neither body nor etag, `kv/set`
-GETs the value once per call. If that GET fails with a status other
-than `404` or `410`, the write rejects with
+with `onconflict` GETs the value once per call. If that GET fails with
+a status other than `404` or `410`, the write rejects with
 `ChelErrorUnexpectedHttpResponseCode` (`cause`: the status) without
 calling `onconflict`, or, on the last attempt, with a conflict error
 whose cause has only `etag`.
