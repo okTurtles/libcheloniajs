@@ -600,6 +600,30 @@ describe('chelonia/kv/set', () => {
     assert.deepStrictEqual([e.cause, onconflictCalls, calls], [{ etag: 'etag-1' }, 0, ['GET']])
   })
 
+  // Unlike a 404 or 410, an empty 2xx doesn't say that the key is absent
+  it("doesn't read an empty successful GET as an absent value", async () => {
+    const { contractID, signingKeyId } = setupContract()
+    for (const status of [200, 204]) {
+      for (const source of valueSources.filter(({ label }) => label.endsWith('GET'))) {
+        let onconflictCalls = 0
+        const calls: string[] = stubFetch((method) => {
+          if (calls.length > source.requests.length) return accepted()
+          return method === 'POST'
+            ? conflict()
+            : new Response(null, { status, headers: { etag: 'etag-5' } })
+        })
+        const e = await within(sbp('chelonia/kv/set', contractID, 'settings', source.data, {
+          signingKeyId,
+          onconflict: (args: ConflictArgs) => { onconflictCalls++; return merge(args) }
+        }).catch((e: unknown) => e), `kv/set (${source.label}, ${status})`)
+        const label = `${source.label}, ${status}: ${String(e)}`
+        assert.ok(isKvConflict(e), label)
+        assert.match(e.message, /got a conflict whose value can't be read$/, label)
+        assert.deepStrictEqual([onconflictCalls, calls], [0, source.requests], label)
+      }
+    }
+  })
+
   // The cause can't tell the last two apart
   it('prefixes its errors with the contract and key, and says why it gave up', async () => {
     const { contractID, signingKeyId, signingKey } = setupContract()

@@ -3153,7 +3153,7 @@ export default sbp('sbp/selectors/register', {
           throw unexpectedKvResponse(label, 'GET', recovered)
         }
       }
-      if (!text) return { status: 'absent', etag, httpStatus: response.status }
+      if (!text && !response.ok) return { status: 'absent', etag, httpStatus: response.status }
       const body = JSON.parse(text)
       let value = classifyKvValue<JSONType>(this, contractID, key, body)
       if (value.status === 'ahead' && wait && !allowUnverifiedConflict) {
