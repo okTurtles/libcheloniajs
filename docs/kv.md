@@ -111,7 +111,7 @@ for each option and for the whole options argument of
 |---|---|---|
 | `onHeightAhead` | `'sync'` | `'reject'`: reject with `ChelErrorKvHeightAhead` at once (no wait, no sync). |
 | `maxHeightRecoveries` | `2` | Syncs before giving up. `0`: one short wait for incoming events, no sync. |
-| `signal` | none | Aborting rejects with `signal.reason` if it is an `Error` (else an `AbortError`), even while the POST is in flight, when the server may still store the write (its echo or the next load brings it in). Once the server has confirmed the write, the call resolves. |
+| `signal` | none | Aborting rejects with `signal.reason` if it is an `Error` (else an `AbortError`), even while the POST is in flight (`withHeightRecovery`: if the attempt passes it on), when the server may still store the write (its echo or the next load brings it in). Once the server has confirmed the write, the call resolves. |
 
 Whatever the options, a `409` still makes `kv/set` sync the contract
 once per call (see the
@@ -224,9 +224,10 @@ ahead or malformed fails (`'error'`).
 
 `onconflict` gets `currentStatus` (`'present'`, `'absent'`, `'ahead'`
 or `'malformed'`). By default an unverifiable value fails the write
-instead of reaching `onconflict`; a blind writer, which doesn't need
-the current value, can pass `allowUnverifiedConflict: true` to get it
-(reading `currentData` then throws).
+instead of reaching `onconflict`; a blind `kv/set` or `queuedSet`
+writer, which doesn't need the current value, can pass
+`allowUnverifiedConflict: true` to get it (reading `currentData` then
+throws).
 
 ### Where not to await
 

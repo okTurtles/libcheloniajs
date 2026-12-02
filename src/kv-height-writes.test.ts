@@ -15,7 +15,7 @@ import { ChelErrorKvMaxAttempts } from './internal-errors.js'
 import { kvHeightTimings } from './kv-height.js'
 import { until, waitMicrotasks, within } from './test-utils.js'
 import type {
-  ChelContractState, ChelKvGetResult, ChelKvOnConflictCallback, JSONType, KvHeightRecoveryAttempt,
+  ChelKvGetResult, ChelKvOnConflictCallback, JSONType, KvHeightRecoveryAttempt,
   KvHeightRecoveryOptions
 } from './types.js'
 
@@ -485,7 +485,7 @@ describe('chelonia/kv/withHeightRecovery', () => {
     const attempt = () => ++calls
     for (const options of [
       { onHeightAhead: 'never' }, { maxHeightRecoveries: -1 }, { maxHeightRecoveries: 1.5 },
-      { maxHeightRecoveries: '2' }
+      { maxHeightRecoveries: '2' }, { signal: {} }, { signal: 0 }
     ]) {
       await assert.rejects(
         recover(attempt, options as KvHeightRecoveryOptions),
@@ -525,8 +525,7 @@ const queuedSet = (args: Record<string, unknown>) =>
   }>
 
 const renameKey = (id: string, name: string) => {
-  const state = rootState() as unknown as Record<string, ChelContractState>
-  state[CONTRACT_ID]._vm.authorizedKeys[id].name = name
+  rootState()[CONTRACT_ID]._vm.authorizedKeys[id].name = name
 }
 
 describe('chelonia/kv/queuedSet', () => {
@@ -682,7 +681,7 @@ describe('chelonia/kv/queuedSet', () => {
   it('validates its options before any request', async () => {
     for (const options of [
       { maxAttempts: 0 }, { maxAttempts: 1.5 }, { maxAttempts: '3' }, { onHeightAhead: 'never' },
-      { maxHeightRecoveries: -1 }
+      { maxHeightRecoveries: -1 }, { signal: {} }, { signal: false }
     ]) {
       await assert.rejects(queuedSet({ key: 'note', data: 'x', ...options }), {
         name: 'ChelErrorKvUpdateInvalid', message: /queuedSet: /

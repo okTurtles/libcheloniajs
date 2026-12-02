@@ -303,6 +303,13 @@ export function resolveRecoveryOptions (
     )
   }
   assertIntegerOption('maxHeightRecoveries', maxHeightRecoveries, 0, operation)
+  // Not `instanceof`, which fails for a signal from another realm
+  const signal: unknown = options?.signal
+  if (signal != null && Object.prototype.toString.call(signal) !== '[object AbortSignal]') {
+    throw new ChelErrorKvUpdateInvalid(
+      `[chelonia/kv] ${operation}: \`signal\` must be an AbortSignal`
+    )
+  }
   return { onHeightAhead, maxHeightRecoveries }
 }
 
