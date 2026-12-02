@@ -325,7 +325,7 @@ export const syncIfBehind = function (
 // that follows the new SUB. A new client's first connection lost nothing.
 export const reconcilePubsub = function (
   this: CheloniaContext,
-  trigger: 'connected' | 'reconnected' | 'periodic' | 'publish' | 'kv/set'
+  trigger: 'connected' | 'reconnected' | 'periodic' | 'publish' | 'kv/set' | 'kv recovery'
 ): void {
   if (trigger !== 'connected') {
     const { missing } = sbp('chelonia/pubsub/status') as ChelPubSubStatus
@@ -827,6 +827,10 @@ export default sbp('sbp/selectors/register', {
   },
   // used by, e.g. 'chelonia/contract/wait'
   'chelonia/private/noop': function () {},
+  // `reconcilePubsub` for the KV height recovery, which can't import this module
+  'chelonia/private/kv/reconcilePubsub': function (this: CheloniaContext) {
+    if (this.pubsub) reconcilePubsub.call(this, 'kv recovery')
+  },
   'chelonia/private/in/sync': function (
     this: CheloniaContext,
     contractIDs: string | string[],
@@ -3579,6 +3583,8 @@ const handleEvent = {
     }
     this.config.reactiveSet(state.contracts[contractID], 'HEAD', hash)
     this.config.reactiveSet(state.contracts[contractID], 'height', height)
+    // Right here, so that a throw further down can't keep KV waits asleep
+    sbp('chelonia/kv/_notifyHeight', contractID, height)
     // If there were decryption errors due to missing encryption keys, we store
     // those key IDs. If those key IDs are later shared with us, we can re-sync
     // the contract. Without this information, we can only guess whether a
