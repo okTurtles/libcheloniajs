@@ -15,6 +15,7 @@ import {
   retainedContract, sleep, staleContract, waitFor
 } from './pubsub/test-harness.js'
 import type { RelayRequest, TestContract } from './pubsub/test-harness.js'
+import { within } from './test-utils.js'
 import type { ChelRootState, KvHeightRecoveryAttempt } from './types.js'
 
 const SLOT = 'hung'
@@ -100,7 +101,8 @@ describe('chelonia/reset with a request that never settles', () => {
         assert.ok(await waitFor(() => resetDone, { timeout: 3000 }), 'the reset is still waiting')
         // (Node.js may fire a timer up to 1 ms early)
         assert.ok(took >= 199, `the reset aborted after ${took} ms, before resetDrainTimeout`)
-        assert.equal(await work, 'AbortError', 'the work did not reject with an AbortError')
+        assert.equal(await within(work, 'the aborted work'), 'AbortError',
+          'the work did not reject with an AbortError')
         const state = sbp('chelonia/private/state') as ChelRootState
         assert.deepEqual(Object.keys(state.contracts), [], 'contracts left after the reset')
         // Nothing retries the aborted work after the reset (which restarts
@@ -112,7 +114,7 @@ describe('chelonia/reset with a request that never settles', () => {
       } finally {
         answer(new Response('', { status: 500 }))
         relay.onRequest = undefined
-        await reset
+        await within(reset, 'the reset')
       }
     })
   }
@@ -147,11 +149,12 @@ describe('chelonia/reset with a request that never settles', () => {
     const logged = logs.fromNow()
     const reset = sbp('chelonia/reset')
     try {
-      assert.equal(await work, 'AbortError', 'the write did not reject with an AbortError')
+      assert.equal(await within(work, 'the aborted write'), 'AbortError',
+        'the write did not reject with an AbortError')
     } finally {
       answer(new Response('', { status: 500 }))
       relay.onRequest = undefined
-      await reset
+      await within(reset, 'the reset')
     }
     // Neither a retry (also one that the abort stops before it posts, or one
     // after the reset) nor a pubsub reconcile for a contract that the reset
@@ -179,7 +182,7 @@ describe('chelonia/reset with a request that never settles', () => {
         const waited = !resetDone
         answer(new Response('', { status: 500 }))
         relay.onRequest = undefined
-        await Promise.all([sync, reset])
+        await within(Promise.all([sync, reset]), 'the sync and the reset')
         assert.ok(waited, `resetDrainTimeout: ${String(value)} did not wait`)
       }
     } finally {
