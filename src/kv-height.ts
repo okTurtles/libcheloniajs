@@ -218,7 +218,7 @@ export async function waitForHeight (
   )
 }
 
-async function waitForSyncEnd (
+export async function waitForSyncEnd (
   ctx: CheloniaContext,
   contractID: string,
   { timeoutMs = kvHeightTimings.waitMs, signal }: HeightWaitOptions = {}

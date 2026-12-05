@@ -42,6 +42,7 @@ import {
 import {
   ChelErrorInvalidMessageHeight,
   ChelErrorKvHeightMalformed,
+  ChelErrorKvUpdateInvalid,
   ChelErrorResourceGone,
   ChelErrorUnexpected,
   ChelErrorUnexpectedHttpResponseCode,
@@ -75,6 +76,7 @@ import {
   sessionSignal,
   waitForHeight,
   waitForHeightAfterSync,
+  waitForSyncEnd,
   WEBSOCKET_OPEN
 } from './kv-height.js'
 import { initKvRuntime, resetKvRuntime } from './kv-runtime.js'
@@ -3156,6 +3158,7 @@ export default sbp('sbp/selectors/register', {
       }
       if (!text && !response.ok) return { status: 'absent', etag, httpStatus: response.status }
       const body = JSON.parse(text)
+      conflictBody = body
       let value = classifyKvValue<JSONType>(this, contractID, key, body)
       if (value.status === 'ahead' && wait && !allowUnverifiedConflict) {
         await waitForHeight(this, contractID, value.requiredHeight, {
@@ -3187,7 +3190,18 @@ export default sbp('sbp/selectors/register', {
       if (error) throw error
       return value
     }
-    const resolveConflict = async (value: KvServerValue, status: number) => {
+    const resolveConflict = async (read: KvServerValue, status: number) => {
+      // A present value decodes against the contract state it was read with,
+      // which a resync (e.g. during the backoff) replaces: decode it again
+      let value = read
+      if (read.status === 'present') {
+        await resyncEnded()
+        value = verified({
+          ...classifyKvValue<JSONType>(this, contractID, key, conflictBody),
+          etag: read.etag,
+          httpStatus: read.httpStatus
+        })
+      }
       const unverified = () => unverifiedError(this, contractID, key, value)
       const serverValue: KvConflictServerValue = value.status === 'present'
         ? { currentStatus: 'present', currentValue: value.parsed }
@@ -3227,6 +3241,26 @@ export default sbp('sbp/selectors/register', {
         return 0
       }
     }
+    // A resync removes the contract's keys and height, then replays its events
+    // into a new state object: until it ends, signing fails, and so does
+    // decoding a value read before it. Waits up to `heightWaitMs` for it to end
+    const resyncEnded = async () => {
+      const ready = () => {
+        const state = sbp(this.config.stateSelector)[contractID]
+        return !!state?._vm && !state._volatile?.resyncing
+      }
+      if (this.currentSyncs[contractID]) loadedOrSynced = true
+      return ready() || ((await waitForSyncEnd(this, contractID, {
+        timeoutMs: heightWaitMs ?? undefined, signal
+      })) && ready())
+    }
+    // A lower bound of the server's contract height
+    const heightAtCall = localHeight(this, contractID) ?? 0
+    // Whether the contract was in local state at the call, or a sync of it ran
+    // since: if neither, a missing state is not a sync's doing
+    let loadedOrSynced = !!sbp(this.config.stateSelector)[contractID]?._vm
+    // The body of the last value read (`readServerValue`)
+    let conflictBody: unknown
 
     try {
       for (;;) {
@@ -3240,6 +3274,19 @@ export default sbp('sbp/selectors/register', {
           if (!value) throw conflictError('unreadable', value, response)
           if (await resolveConflict(value, response.status)) continue
           return { etag: null }
+        }
+        if (!(await resyncEnded())) {
+          // Not loaded, or removed but not by a sync (a resync keeps the state object, a
+          // release doesn't): a height error's remedy (a sync) would subscribe to it
+          const removedBySync = loadedOrSynced && !!sbp(this.config.stateSelector)[contractID]
+          if (!removedBySync && !this.currentSyncs[contractID]) {
+            throw new ChelErrorKvUpdateInvalid(
+              `[chelonia/kv] ${label}: ${contractID} is not in local state`
+            )
+          }
+          throw heightAheadError(this, contractID, key, {
+            requiredHeight: heightAtCall, exact: false, etag: ifMatch ?? null, httpStatus: 0
+          }, { syncing: !!this.currentSyncs[contractID] })
         }
         const message = outputEncryptedOrUnencryptedMessage.call(this, {
           contractID, innerSigningKeyId, encryptionKeyId, signingKeyId, data, meta: key

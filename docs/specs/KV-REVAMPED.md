@@ -312,7 +312,7 @@ and `chelonia/reset` end it at any request, wait or backoff with
 |---|---|
 | `409` (stale stamp) | Sync if behind (below), wait up to `heightWaitMs` until the local height is ≥ max(posted stamp + 1, stored value's stamp), then re-sign the same data with the same `if-match` (from the second re-sign on, after a random 0.25-0.5 s delay). If the wait times out, or after 5 re-signs per call, `ChelErrorKvHeightAhead` (`exact: false`, `httpStatus: 409`). Never calls `onconflict`, doesn't count against `maxAttempts`. |
 | `412`, no `onconflict` | `ChelErrorKvMaxAttempts` at once: no wait, no extra GET, never a height error. |
-| `412`, attempts left | An `ahead` value gets one passive wait (`heightWaitMs`) and is reclassified: still `ahead` ⇒ `ChelErrorKvHeightAhead`, `malformed` ⇒ `ChelErrorKvHeightMalformed`. Otherwise a random 0-1.5 s backoff, then `onconflict`. |
+| `412`, attempts left | An `ahead` value gets one passive wait (`heightWaitMs`) and is reclassified: still `ahead` ⇒ `ChelErrorKvHeightAhead`, `malformed` ⇒ `ChelErrorKvHeightMalformed`. Otherwise a random 0-1.5 s backoff, then `onconflict`, with a `present` value decoded against the contract's state after the backoff (below). |
 | `412`, last attempt | Read without a wait: `ahead` / `malformed` ⇒ the height error (with this response's etag), else `ChelErrorKvMaxAttempts`. |
 
 **After a `409`.** The sync runs only for a contract Chelonia is
@@ -325,6 +325,23 @@ is running and the height is already reached. When the `409` ends in
 `ChelErrorKvHeightAhead`, the local height may have reached
 `requiredHeight` (a sync was still running, or the re-signs ran out);
 the message says which.
+
+**During a resync.** A resync removes the contract's keys and height,
+and its replay rebuilds them in a new state object. Before each
+signature, and before decoding a `present` value for `onconflict` (a
+`412`'s after the backoff, or the fetch-first GET's), `kv/set` waits up
+to `heightWaitMs` for a running resync to end. If it doesn't, the value
+is reclassified against the state replayed so far (`ahead`, an
+unverifiable value, until the replay reaches its stamp; else
+`present`). A signature that the resync still blocks rejects with
+`ChelErrorKvHeightAhead` (`exact: false`, `requiredHeight`: the local
+height when the call began, 0 if it had none, `httpStatus: 0`), as does
+signing after a sync removed the contract's state during the call.
+Signing for a contract that isn't in local state for another reason
+(e.g. never loaded, or released), with no sync of it running, rejects
+with `ChelErrorKvUpdateInvalid` (`… is not in local state`). Not
+covered: a resync that starts while `onconflict` awaits, before it
+reads `currentData` (slot writes read it first).
 
 A value that can't be read (not JSON) ends the call at once with
 `ChelErrorKvMaxAttempts`, whatever the attempts left. The fetch-first

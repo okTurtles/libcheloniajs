@@ -817,10 +817,12 @@ export type KvServerValueStatus = 'absent' | 'present' | 'ahead' | 'malformed';
 
 export type KvHeightAheadCause = {
   requiredHeight: number;
-  // false: `requiredHeight` is only a lower bound (inferred from a 409)
+  // false: `requiredHeight` is only a lower bound (inferred from a 409, or, when
+  // `kv/set` couldn't sign, the local height when it was called)
   exact: boolean;
   localHeight: number | undefined;
   etag: string | null;
+  // 0: no response (`kv/set` couldn't sign: a sync of the contract was running or removed its state)
   httpStatus: number;
 };
 

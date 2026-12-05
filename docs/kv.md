@@ -112,6 +112,32 @@ wait while the pubsub socket is down), or after 5 re-signs (the second
 and later ones after a random delay of 0.25-0.5 s). `409`s never reach
 `onconflict`.
 
+A resync of the contract (`chelonia/contract/sync` with `resync`, or a
+key share this device was missing) removes its keys and height, then
+its replay restores them. `kv/set` waits up to `heightWaitMs` for a
+running resync before each signature, and before it decodes the value
+that `onconflict` gets (a `412`'s after the backoff, or the first
+GET's), so that it decodes it against the replayed state. If the
+resync doesn't end in time, that value is classified against the state
+replayed so far: `ahead` (an unverifiable value) until the replay
+reaches its height, else decoded. A signature that the resync still
+blocks rejects with `ChelErrorKvHeightAhead` (`exact: false`,
+`httpStatus: 0`, `requiredHeight`: the local height when the call
+began, 0 if it had none), as does signing after a sync removed the
+contract's state during the call (e.g. a resync that failed). Signing
+for a contract that isn't in local state for another reason (e.g. never
+loaded, or released), with no sync of it running, rejects with
+`ChelErrorKvUpdateInvalid` (`… is not in local state`) instead. An
+`onconflict` that awaits before it reads `currentData` can still get a
+signature error from it, if a resync starts meanwhile.
+
+With default options, the waits of one `kv/set` call add up to at most
+30.5 s (33.5 s with `data` undefined): 1.5 s before its first signature
+(4.5 s with `data` undefined), up to 3.5 s before each of the 5
+re-signs after `409`s (3 s before the first), and up to 6 s before each
+of the 2 retries after `412`s. Its requests, `onconflict` and the sync
+after a `409`, which only `signal` bounds, come on top.
+
 A conflict value that `kv/set` can't read (in a `412`, or, with `data`
 undefined, in the first GET) ends the call at once with its conflict
 error (`isKvConflict`), whatever the attempts left. That error's
@@ -236,6 +262,11 @@ Behaviour changes (see [Contract heights](#contract-heights)):
 - **Unverifiable values reject** with `ChelErrorKvHeightAhead` /
   `ChelErrorKvHeightMalformed` (from `kv/get`, and from `kv/set` instead
   of reaching `onconflict`), not with `ChelErrorInvalidMessageHeight`.
+- **Signing for a contract that isn't in local state** rejects with
+  `ChelErrorKvUpdateInvalid` (`… is not in local state`), not with a
+  `TypeError` or `ChelErrorSignatureKeyNotFound`, unless a sync of it is
+  running or removed its state during the call
+  ([details](#raw-kvget-and-kvset)).
 - **Invalid options reject up front.** A bad `maxAttempts` or
   `heightWaitMs`, or `data === undefined` without `onconflict`, rejects
   with a `TypeError` before any request.

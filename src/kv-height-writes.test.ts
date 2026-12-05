@@ -2,10 +2,11 @@ import sbp from '@sbp/sbp'
 import assert from 'node:assert'
 import { describe, it } from 'node:test'
 
+import { isKvHeightAhead } from './errors.js'
 import {
   activate, CONTRACT_ID, defineSlot, drainLanes, filterCalls, gateLane, holdGets, holdSyncs,
   installKvHarness, keys, mirror, server, serverValue, setLocalHeight, sleep, START_HEIGHT, syncs,
-  update, type UpdateOptions, writeAsDeviceB
+  resync, update, type UpdateOptions, writeAsDeviceB
 } from './kv-height-harness.js'
 import { kvHeightTimings } from './kv-height.js'
 import { until, within } from './test-utils.js'
@@ -406,5 +407,201 @@ describe('KV requests in flight that the caller aborts', () => {
     controller.abort(STOP)
     assert.strictEqual(await within(settled, 'the aborted kv/set', 1000), STOP)
     assert.deepStrictEqual(server.posts().map(({ status }) => status), Array(6).fill(409))
+  })
+})
+
+// A resync (e.g. after a key share that this device was missing) removes the
+// contract's keys and height, and replays its events into a new state object
+describe('KV writes during a contract resync', () => {
+  installKvHarness()
+
+  const resyncing = () => !!sbp('chelonia/contract/isResyncing', CONTRACT_ID)
+  type Settled<T> = { value?: T; error?: Error & { cause?: unknown } }
+  const settle = <T>(promise: Promise<T>): Promise<Settled<T>> =>
+    promise.then((value) => ({ value }), (error) => ({ error }))
+
+  for (const [title, heightWaitMs] of [
+    ['waits for a resync running at its re-sign, then re-signs', 60_000],
+    ['rejects with a height error if a resync running at its re-sign outlasts heightWaitMs', 0]
+  ] as const) {
+    it(`kv/set ${title}`, async () => {
+      writeAsDeviceB('names', ['a'])
+      await activate()
+      const release = holdSyncs()
+      let resynced: Promise<unknown> | undefined
+      // The resync starts while the app resolves the 412
+      const onconflict: ChelKvOnConflictCallback = async ({ etag }) => {
+        resynced = resync()
+        await until(resyncing, 'the resync')
+        return [['b'], etag ?? undefined]
+      }
+      const write = settle(sbp('chelonia/kv/set', CONTRACT_ID, 'names', ['b'], {
+        signingKeyId: keys.cskId,
+        encryptionKeyId: keys.cekId,
+        ifMatch: '"stale"',
+        heightWaitMs,
+        onconflict
+      }) as Promise<{ etag: string | null }>)
+      await until(() => resynced, 'the resync')
+      await sleep(20)
+      assert.strictEqual(server.posts().length, 1)
+      if (heightWaitMs) release()
+      const { value, error } = await within(write, 'kv/set')
+      release()
+      await within(resynced!, 'the resync')
+      if (heightWaitMs) {
+        assert.deepStrictEqual(value, { etag: server.etagOf('names') }, String(error))
+        assert.deepStrictEqual(server.posts().map(({ status }) => status), [412, 204])
+        return
+      }
+      assert.strictEqual(error?.name, 'ChelErrorKvHeightAhead', String(error))
+      assert.match(error.message, /a sync of it is still running/)
+      assert.deepStrictEqual(error.cause, {
+        requiredHeight: START_HEIGHT,
+        exact: false,
+        localHeight: undefined,
+        etag: server.etagOf('names'),
+        httpStatus: 0
+      })
+    })
+  }
+
+  // The 412's value is read and classified before the conflict backoff, and
+  // decoded (by `onconflict`) after it
+  for (const [title, ends] of [
+    ['merges the value if the resync ends during the backoff', 'in the backoff'],
+    ['waits for the resync if it runs past the backoff, then merges', 'in the wait'],
+    ['waits for the resync if its replay is partway when the backoff ends', 'partway'],
+    ['rejects with a height error if the resync outlasts the wait', 'never']
+  ] as const) {
+    it(`update with a 412, a resync starts in its conflict backoff: ${title}`, async () => {
+      writeAsDeviceB('names', ['a'])
+      defineSlot({ key: 'names', defaultValue: [] })
+      await activate()
+      server.onPost = () => {
+        server.onPost = undefined
+        writeAsDeviceB('names', ['a', 'b'])
+      }
+      const release = ends === 'in the backoff' ? () => {} : holdSyncs()
+      if (ends === 'never') kvHeightTimings.waitMs = 0
+      let resynced: Promise<unknown> | undefined
+      // Only the backoff draws a random number, once the 412 is read
+      Math.random = () => {
+        if (server.posts().length === 1 && !resynced) {
+          const { _vm } = sbp('chelonia/private/state')[CONTRACT_ID]
+          resynced = resync()
+          if (ends === 'partway') {
+            // The keys are back, the height not yet
+            sbp('chelonia/private/state')[CONTRACT_ID]._vm = _vm
+            setLocalHeight(START_HEIGHT - 1)
+          }
+        }
+        return ends === 'in the backoff' ? 0.2 : 0
+      }
+      const write = settle(update('names', (names) => [...(names as string[]), 'c']))
+      await until(() => resynced, 'the resync')
+      // The resync ends within the 300 ms backoff, or is held past the 0 ms one
+      await (ends === 'in the backoff' ? within(resynced!, 'the resync') : sleep(20))
+      assert.strictEqual(server.posts().length, 1)
+      release()
+      const { value, error } = await within(write, 'update')
+      await within(resynced!, 'the resync')
+      if (ends === 'never') {
+        assert.strictEqual(error?.name, 'ChelErrorKvHeightAhead', String(error))
+        return
+      }
+      assert.deepStrictEqual(value, ['a', 'b', 'c'], String(error))
+      assert.deepStrictEqual(server.posts().map(({ status }) => status), [412, 204])
+    })
+  }
+
+  // With no wait, the 412's value is decoded, and the write signed, against the
+  // state that the resync has replayed so far
+  for (const [title, replayed, decoded] of [
+    ['has just started', undefined, 0],
+    ['has replayed the keys, not the height', START_HEIGHT - 1, 0],
+    ['has replayed up to the height of the value', START_HEIGHT, 1]
+  ] as const) {
+    it(`kv/set with heightWaitMs 0, a resync that ${title}: success or a height error`, async () => {
+      writeAsDeviceB('names', ['a'])
+      await activate()
+      const release = holdSyncs()
+      let resynced: Promise<unknown> | undefined
+      // Only the backoff draws a random number, once the 412 is read
+      Math.random = () => {
+        if (resynced) return 0
+        const { _vm } = sbp('chelonia/private/state')[CONTRACT_ID]
+        resynced = resync()
+        if (replayed !== undefined) {
+          sbp('chelonia/private/state')[CONTRACT_ID]._vm = _vm
+          setLocalHeight(replayed)
+        }
+        return 0
+      }
+      let calls = 0
+      const onconflict: ChelKvOnConflictCallback = async ({ currentData, etag }) => {
+        calls++
+        return [[...currentData as string[], 'b'], etag ?? undefined]
+      }
+      const set = () => settle(sbp('chelonia/kv/set', CONTRACT_ID, 'names', ['b'], {
+        signingKeyId: keys.cskId,
+        encryptionKeyId: keys.cekId,
+        ifMatch: '"stale"',
+        heightWaitMs: 0,
+        onconflict
+      }) as Promise<unknown>)
+      // The 412 path, then a call while the resync still runs (the signing path)
+      const outcomes = [await within(set(), 'kv/set'), await within(set(), 'kv/set')]
+      assert.ok(resyncing())
+      release()
+      await within(resynced!, 'the resync')
+      for (const { error } of outcomes) assert.ok(!error || isKvHeightAhead(error), String(error))
+      assert.deepStrictEqual(server.posts().map(({ status }) => status), [412])
+      // A value decoded against the state replayed so far
+      assert.strictEqual(calls, decoded)
+    })
+  }
+
+  it('kv/set rejects a contract that is not in local state, unless a sync removed it', async () => {
+    writeAsDeviceB('names', ['a'])
+    await activate()
+    const set = (onconflict?: ChelKvOnConflictCallback) => within(sbp('chelonia/kv/set',
+      CONTRACT_ID, 'names', ['b'], {
+        signingKeyId: keys.cskId, encryptionKeyId: keys.cekId, ifMatch: '"stale"', onconflict
+      }) as Promise<unknown>, 'kv/set')
+    // A resync that fails during the call removes the state: sync and retry
+    syncs.fail = true
+    await assert.rejects(set(async ({ etag }) => {
+      await resync().catch(() => {})
+      return [['b'], etag ?? undefined]
+    }), (e) => isKvHeightAhead(e) && e.cause?.httpStatus === 0)
+    // No sync during the call: the contract isn't loaded, whatever the reason
+    const notLoaded = {
+      name: 'ChelErrorKvUpdateInvalid',
+      message: `[chelonia/kv] set: ${CONTRACT_ID}::names: ${CONTRACT_ID} is not in local state`
+    }
+    await assert.rejects(set(), notLoaded)
+    const state = sbp('chelonia/private/state')
+    delete state[CONTRACT_ID]
+    delete state.contracts[CONTRACT_ID]
+    const before = syncs.count
+    await assert.rejects(set(), notLoaded)
+    assert.strictEqual(syncs.count, before)
+    assert.deepStrictEqual(server.posts().map(({ status }) => status), [412])
+  })
+
+  it('kv/set rejects a contract released during the call as not in local state', async () => {
+    writeAsDeviceB('names', ['a'])
+    await activate()
+    const onconflict: ChelKvOnConflictCallback = async ({ etag }) => {
+      sbp('chelonia/private/removeImmediately', CONTRACT_ID)
+      return [['b'], etag ?? undefined]
+    }
+    await assert.rejects(within(sbp('chelonia/kv/set', CONTRACT_ID, 'names', ['b'], {
+      signingKeyId: keys.cskId, encryptionKeyId: keys.cekId, ifMatch: '"stale"', onconflict
+    }) as Promise<unknown>, 'kv/set'), {
+      name: 'ChelErrorKvUpdateInvalid',
+      message: `[chelonia/kv] set: ${CONTRACT_ID}::names: ${CONTRACT_ID} is not in local state`
+    })
   })
 })
