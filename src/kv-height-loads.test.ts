@@ -122,6 +122,23 @@ describe('waitForHeight', () => {
     assert.strictEqual(await within(wait, 'the wait'), true)
   })
 
+  it("doesn't keep a Node.js process alive with its timer", async (t) => {
+    const timeouts = t.mock.method(globalThis, 'setTimeout')
+    let wait: Promise<boolean>
+    try {
+      wait = waitForHeight(ctx, CID, 11, { timeoutMs: 60_000, signal: waits.signal })
+    } finally {
+      timeouts.mock.restore()
+    }
+    const timers = timeouts.mock.calls
+      .filter(({ arguments: args }) => args[1] === 60_000)
+      .map(({ result }) => result as ReturnType<typeof setTimeout>)
+    assert.strictEqual(timers.length, 1, 'not exactly one wait timer')
+    assert.strictEqual(timers[0].hasRef(), false)
+    commit(11)
+    assert.strictEqual(await within(wait, 'the wait'), true)
+  })
+
   it('still wakes the other waits when a height listener throws', async () => {
     const errors = captureConsole(['error'])
     try {

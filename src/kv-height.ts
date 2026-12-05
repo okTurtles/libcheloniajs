@@ -5,7 +5,7 @@ import {
   ChelErrorKvHeightAhead
 } from './errors.js'
 import { CONTRACT_IS_SYNCING } from './events.js'
-import { clampTimerDelay } from './timer-utils.js'
+import { clampTimerDelay, unrefTimer } from './timer-utils.js'
 import type {
   CheloniaContext,
   KvHeightAheadCause,
@@ -195,7 +195,8 @@ function waitFor (
       else resolve(result)
     }
     const onAbort = () => settle(null)
-    const timer = setTimeout(() => settle(false), clampTimerDelay(ms))
+    // Unref'd: when nothing else keeps Node.js running, no event can arrive to end the wait
+    const timer = unrefTimer(setTimeout(() => settle(false), clampTimerDelay(ms)))
     signal?.addEventListener('abort', onAbort, { once: true })
     off = subscribe(() => settle(true))
     if (settled) off()
