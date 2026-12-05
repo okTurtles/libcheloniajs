@@ -3134,8 +3134,8 @@ export default sbp('sbp/selectors/register', {
     const get = () => fetchKv(this, url, contractID, signal)
     const isPreconditionFailed = (response: Response) => response.status === 412
     const conflictError = (
-      reason: KvMaxAttemptsReason, value: KvServerValue | undefined, response: Response
-    ) => kvMaxAttemptsError(label, reason, conflictCause(value, response))
+      reason: KvMaxAttemptsReason, value: KvServerValue | null | undefined, response: Response
+    ) => kvMaxAttemptsError(label, reason, conflictCause(value ?? undefined, response))
     let recoveryGetDone = false
     // A 412 with neither body nor etag can't be retried as is: `recover` allows one
     // GET per call to fetch both. `wait` gives an ahead value one chance to verify.
@@ -3165,8 +3165,8 @@ export default sbp('sbp/selectors/register', {
       }
       return { ...value, etag, httpStatus: response.status }
     }
-    // A conflict value that can't be read is unknown (`undefined`); a final
-    // conflict's is also unknown when reading it fails otherwise
+    // A conflict value that can't be read (not JSON) is `null`; a final
+    // conflict's is unknown (`undefined`) when reading it fails otherwise
     const readConflict = async (
       response: Response,
       { recover = false, wait = false, final = false } = {}
@@ -3175,12 +3175,15 @@ export default sbp('sbp/selectors/register', {
         return await readServerValue(response, { recover, wait })
       } catch (e) {
         if (signal.aborted) throw abortReason(signal)
-        if (!final && !(e instanceof SyntaxError)) throw e
+        if (e instanceof SyntaxError) return null
+        if (!final) throw e
         return undefined
       }
     }
-    const verified = <T extends KvServerValue | undefined>(value: T): T => {
-      const error = allowUnverifiedConflict ? null : unverifiedError(this, contractID, key, value)
+    const verified = <T extends KvServerValue | null | undefined>(value: T): T => {
+      const error = allowUnverifiedConflict || !value
+        ? null
+        : unverifiedError(this, contractID, key, value)
       if (error) throw error
       return value
     }
@@ -3308,7 +3311,8 @@ export default sbp('sbp/selectors/register', {
         const final = --attemptsLeft <= 0
         const value = verified(await readConflict(response, { recover: true, wait: !final, final }))
         // Nothing to merge with a value that can't be read
-        if (final || !value) throw conflictError(final ? 'attempts' : 'unreadable', value, response)
+        if (value === null) throw conflictError('unreadable', value, response)
+        if (final || !value) throw conflictError('attempts', value, response)
         await abortableDelay(randomIntFromRange(0, 1500), signal)
         if (!(await resolveConflict(value, response.status))) return { etag: null }
       }

@@ -624,7 +624,7 @@ describe('chelonia/kv/set', () => {
     }
   })
 
-  // The cause can't tell the last two apart
+  // The cause can't tell the last five apart
   it('prefixes its errors with the contract and key, and says why it gave up', async () => {
     const { contractID, signingKeyId, signingKey } = setupContract()
     const prefix = `[chelonia/kv] set: ${contractID}::settings`
@@ -650,7 +650,17 @@ describe('chelonia/kv/set', () => {
         ' ran out of attempts resolving conflicts', { etag: 'etag-1' }],
       [{ x: 1 }, { maxAttempts: 2, onconflict: merge },
         () => new Response('not json', { status: 412, headers: { etag: 'etag-1' } }),
-        " got a server value that can't be read", { etag: 'etag-1' }]
+        " got a server value that can't be read", { etag: 'etag-1' }],
+      // Also on the last attempt, and in a recovery GET
+      [{ x: 1 }, { maxAttempts: 1, onconflict: merge },
+        () => new Response('not json', { status: 412, headers: { etag: 'etag-1' } }),
+        " got a server value that can't be read", { etag: 'etag-1' }],
+      [{ x: 1 }, { maxAttempts: 1, onconflict: merge },
+        (n) => n ? new Response('not json', { status: 200 }) : conflict(),
+        " got a server value that can't be read", { etag: null }],
+      [{ x: 1 }, { maxAttempts: 1, onconflict: merge },
+        (n) => n ? status(500, 'Internal Server Error')() : conflict(),
+        ' ran out of attempts resolving conflicts', { etag: null }]
     ]
     for (const [data, options, respond, message, cause] of cases) {
       let n = 0
