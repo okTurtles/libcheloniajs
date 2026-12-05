@@ -3208,6 +3208,13 @@ export default sbp('sbp/selectors/register', {
         }
       })
       if (!result) return false
+      // Undefined `data` would start over with the fetch-first GET, without end
+      if (!Array.isArray(result) || result[0] === undefined) {
+        throw new TypeError(
+          `[chelonia/kv] ${label}: \`onconflict\` must return [data, etag] or false ` +
+          "(data can't be undefined)"
+        )
+      }
       ;[data, ifMatch] = result
       return true
     }

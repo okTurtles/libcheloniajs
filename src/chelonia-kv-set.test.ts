@@ -600,6 +600,42 @@ describe('chelonia/kv/set', () => {
     assert.deepStrictEqual([e.cause, onconflictCalls, calls], [{ etag: 'etag-1' }, 0, ['GET']])
   })
 
+  // `sbp` calls aren't type-checked; undefined data would loop on the fetch-first GET,
+  // and a string would write its first character with the second as the etag
+  it('rejects an onconflict result that is not [data, etag] with a TypeError', async () => {
+    const { contractID, signingKeyId, signingKey } = setupContract()
+    const value = () => signValue(signingKey, 'settings', { x: 9 }, '1')
+    const results = [(etag: unknown) => [undefined, etag], () => true, () => ({}), () => 'ab']
+    for (const [data, result] of results.flatMap((r) => [[{ x: 1 }, r], [undefined, r]] as const)) {
+      let onconflictCalls = 0
+      // A failing request ends a loop
+      const calls: string[] = stubFetch((method) => {
+        if (calls.length > 2) return new Response('', { status: 500 })
+        return method === 'POST'
+          ? conflict(value(), 'etag-1')
+          : Response.json(value(), { headers: { etag: 'etag-1' } })
+      })
+      const e = await within(sbp('chelonia/kv/set', contractID, 'settings', data, {
+        signingKeyId,
+        onconflict: async ({ etag }: ConflictArgs) => {
+          onconflictCalls++
+          return result(etag)
+        }
+      }).catch((e: unknown) => e), 'kv/set')
+      assert.ok(e instanceof TypeError, String(e))
+      assert.strictEqual(e.message, `[chelonia/kv] set: ${contractID}::settings: \`onconflict\` ` +
+        "must return [data, etag] or false (data can't be undefined)")
+      assert.deepStrictEqual([onconflictCalls, calls], [1, [data ? 'POST' : 'GET']])
+    }
+    // `null` is data
+    let posts = 0
+    stubFetch(() => posts++ ? accepted() : conflict(value(), 'etag-1'))
+    const result = await within(sbp('chelonia/kv/set', contractID, 'settings', { x: 1 }, {
+      signingKeyId, onconflict: async ({ etag }: ConflictArgs) => [null, etag ?? undefined]
+    }), 'kv/set with null data')
+    assert.deepStrictEqual([result, posts], [{ etag: 'cid-ok' }, 2])
+  })
+
   // Unlike a 404 or 410, an empty 2xx doesn't say that the key is absent
   it("doesn't read an empty successful GET as an absent value", async () => {
     const { contractID, signingKeyId } = setupContract()

@@ -195,7 +195,9 @@ direct callers (the high-level slot API hides them):
   (previously `Promise<[JSONType, string]>`). The `etag` element may be
   `undefined` when the server returned neither `x-cid` nor `etag`
   (typical for 404 / 410 fall-throughs); the primitive then sends
-  `if-match: ""` (no value), so the POST still goes through.
+  `if-match: ""` (no value), so the POST still goes through. A truthy
+  result that isn't such an array, or `undefined` data (not a
+  `JSONType`), rejects with a `TypeError`.
 - **Any falsy `onconflict` return aborts the write** (including `false`,
   `null`, `undefined`, `0`, `''`). The runtime `if (!result) return false`
   guard already existed pre-revamp, so a falsy return always silently
