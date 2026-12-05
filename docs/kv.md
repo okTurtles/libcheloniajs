@@ -272,7 +272,14 @@ Behaviour changes (see [Contract heights](#contract-heights)):
   ([details](#raw-kvget-and-kvset)).
 - **Invalid options reject up front.** A bad `maxAttempts` or
   `heightWaitMs`, or `data === undefined` without `onconflict`, rejects
-  with a `TypeError` before any request.
+  with a `TypeError` before any request. For `maxAttempts`, that is
+  anything but `null`, `undefined` or a positive safe integer, including
+  values that used to be accepted: `Infinity`, which retried conflicts
+  without limit (use `Number.MAX_SAFE_INTEGER`), and `0`, negative,
+  fractional, `NaN` or string values, with which a write without a
+  conflict went through. Writes through `chelonia/kv/update`, `clear`
+  and `queuedSet` reject the same values, so their callers are affected
+  too.
 
 ## Schema-driven default normalization
 
