@@ -310,7 +310,7 @@ and `chelonia/reset` end it at any request, wait or backoff with
 
 | Response | Behaviour |
 |---|---|
-| `409` (stale stamp) | Sync if behind (below), wait up to `heightWaitMs` until the local height is ≥ max(posted stamp + 1, stored value's stamp), then re-sign the same data with the same `if-match`. If the wait times out, or after 5 re-signs per call, `ChelErrorKvHeightAhead` (`exact: false`, `httpStatus: 409`). Never calls `onconflict`, doesn't count against `maxAttempts`. |
+| `409` (stale stamp) | Sync if behind (below), wait up to `heightWaitMs` until the local height is ≥ max(posted stamp + 1, stored value's stamp), then re-sign the same data with the same `if-match` (from the second re-sign on, after a random 0.25-0.5 s delay). If the wait times out, or after 5 re-signs per call, `ChelErrorKvHeightAhead` (`exact: false`, `httpStatus: 409`). Never calls `onconflict`, doesn't count against `maxAttempts`. |
 | `412`, no `onconflict` | `ChelErrorKvMaxAttempts` at once: no wait, no extra GET, never a height error. |
 | `412`, attempts left | An `ahead` value gets one passive wait (`heightWaitMs`) and is reclassified: still `ahead` ⇒ `ChelErrorKvHeightAhead`, `malformed` ⇒ `ChelErrorKvHeightMalformed`. Otherwise a random 0-1.5 s backoff, then `onconflict`. |
 | `412`, last attempt | Read without a wait: `ahead` / `malformed` ⇒ the height error (with this response's etag), else `ChelErrorKvMaxAttempts`. |

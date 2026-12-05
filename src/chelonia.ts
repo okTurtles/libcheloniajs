@@ -3294,6 +3294,9 @@ export default sbp('sbp/selectors/register', {
               syncing: !!this.currentSyncs[contractID]
             })
           }
+          // `requiredHeight` is only a lower bound: let a burst of events
+          // settle before each re-sign after the first
+          if (staleStampRetries > 1) await abortableDelay(randomIntFromRange(250, 500), signal)
           continue
         }
         if (!isPreconditionFailed(response)) throw unexpectedKvResponse(label, 'POST', response)

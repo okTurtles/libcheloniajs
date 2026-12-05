@@ -861,6 +861,44 @@ describe('chelonia/kv/set', () => {
     }
   })
 
+  it('waits a random 0.25-0.5 s before each re-sign after the first', async () => {
+    const { contractID, signingKeyId } = setupContract()
+    // The shortest delays, 250 ms
+    Math.random = () => 0
+    const times: number[] = []
+    // Each write finds the server one event further along, until 400 ms after the first re-sign
+    const posts = recordPosts((n) => {
+      times.push(performance.now())
+      if (n > 1 && times[n] - times[1] >= 400) return accepted()
+      setLocalHeight(contractID, n + 2)
+      return staleStamp()
+    })
+    const result = await within(sbp('chelonia/kv/set', contractID, 'settings', { x: 1 }, {
+      signingKeyId
+    }), 'kv/set')
+    assert.deepStrictEqual(result, { etag: 'cid-ok' })
+    assert.deepStrictEqual(posts.map(({ height }) => height), ['1', '2', '3', '4'])
+    const gaps = times.slice(1).map((time, i) => Math.round(time - times[i]))
+    assert.ok(gaps[0] < 150 && gaps[1] >= 245 && gaps[2] >= 245, `gaps ${gaps}`)
+  })
+
+  it('ends the re-sign delay at once when the caller aborts', async () => {
+    const { contractID, signingKeyId } = setupContract()
+    // Delays of 500 ms
+    Math.random = () => 0.999
+    const controller = new AbortController()
+    const aborted = recordPosts((n) => {
+      if (n === 1) setTimeout(() => controller.abort(STOP), 10)
+      setLocalHeight(contractID, n + 2)
+      return staleStamp()
+    })
+    const e = await within(sbp('chelonia/kv/set', contractID, 'settings', { x: 1 }, {
+      signingKeyId, signal: controller.signal
+    }).catch((e: unknown) => e), 'the aborted kv/set', 300)
+    assert.strictEqual(e, STOP)
+    assert.strictEqual(aborted.length, 2)
+  })
+
   it('keeps re-signs apart from conflict attempts, re-signing what onconflict chose', async () => {
     const { contractID, signingKeyId, signingKey } = setupContract()
     const current = signValue(signingKey, 'settings', { x: 9 }, '1')

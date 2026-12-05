@@ -108,8 +108,9 @@ contract to a conflicting value's height before giving up. After a
 then re-signs the same data once the contract catches up (waiting for a
 running sync first), and rejects with `ChelErrorKvHeightAhead`
 (`exact: false`) if it doesn't within `heightWaitMs` (default 1.5 s; no
-wait while the pubsub socket is down), or after 5 re-signs. `409`s
-never reach `onconflict`.
+wait while the pubsub socket is down), or after 5 re-signs (the second
+and later ones after a random delay of 0.25-0.5 s). `409`s never reach
+`onconflict`.
 
 A conflict value that `kv/set` can't read (in a `412`, or, with `data`
 undefined, in the first GET) ends the call at once with its conflict
