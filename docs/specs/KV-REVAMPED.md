@@ -395,7 +395,8 @@ with the same options.
    reached by then, the recovery rejects with the original error after
    the sync, if the contract is no longer subscribed (it never
    re-subscribes), or after 30 s. A recovery that races a re-sync
-   waits for it.
+   waits for it. A height reached during a resync doesn't count: the
+   replay passes it before the contract can be used again.
 5. No recovery sync starts from `chelonia/reset`'s abort until the reset
    ends (`AbortError`). The reset's drain waits for running ones (unless
    `resetDrainTimeout` aborts their requests); its abort skips one still

@@ -1053,6 +1053,41 @@ describe('KV writes during a contract resync', () => {
     })
   }
 
+  // withHeightRecovery's first attempts get no wait, so kv/set throws at once; the
+  // replay has passed the height of the call, which isn't the contract caught up
+  it('withHeightRecovery waits for a resync whose replay is partway, then kv/set succeeds', async () => {
+    writeAsDeviceB('names', ['a'])
+    await activate()
+    kvHeightTimings.waitMs = 50
+    const release = holdSyncs()
+    const { _vm } = sbp('chelonia/private/state')[CONTRACT_ID]
+    const resynced = resync()
+    sbp('chelonia/private/state')[CONTRACT_ID]._vm = _vm
+    setLocalHeight(START_HEIGHT - 1)
+    assert.strictEqual(localHeight(), START_HEIGHT - 1)
+    const calls: unknown[] = []
+    const write = settle(recover(({ recoveries, heightWaitMs }) => {
+      calls.push({ recoveries, heightWaitMs })
+      return sbp('chelonia/kv/set', CONTRACT_ID, 'names', ['b'], {
+        signingKeyId: keys.cskId,
+        encryptionKeyId: keys.cekId,
+        ifMatch: server.etagOf('names'),
+        heightWaitMs
+      }) as Promise<{ etag: string | null }>
+    }))
+    // Well past the last attempt's 50 ms wait
+    await sleep(200)
+    assert.deepStrictEqual(calls, [{ recoveries: 0, heightWaitMs: 0 }])
+    release()
+    const { value, error } = await within(write, 'the write')
+    await within(resynced, 'the resync')
+    assert.deepStrictEqual(value, { etag: server.etagOf('names') }, String(error))
+    assert.deepStrictEqual(calls, [
+      { recoveries: 0, heightWaitMs: 0 }, { recoveries: 1, heightWaitMs: 0 }
+    ])
+    assert.deepStrictEqual(server.posts().map(({ status }) => status), [204])
+  })
+
   // The 412's value is read and classified before the conflict backoff, and
   // decoded (by `onconflict`) after it
   for (const [title, ends] of [

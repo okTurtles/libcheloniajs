@@ -364,8 +364,10 @@ export async function recoverContractHeight (
   { signal }: { signal: AbortSignal }
 ): Promise<void> {
   const required = kvHeightAheadCause(error)?.requiredHeight
+  // Not while a resync replays: its heights come before the contract is usable
   const reached = () =>
-    typeof required === 'number' && heightReached(ctx, contractID, required)
+    typeof required === 'number' && heightReached(ctx, contractID, required) &&
+    !sbp(ctx.config.stateSelector)[contractID]?._volatile?.resyncing
   if (signal.aborted) throw abortReason(signal)
   if (reached()) return
   if (ctx.kvResetsInProgress > 0) {
