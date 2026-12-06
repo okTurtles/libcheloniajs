@@ -317,6 +317,29 @@ describe('chelonia/kv/withHeightRecovery', () => {
     assert.deepStrictEqual(warnings.map(({ args }) => args.length), [1, 1])
   })
 
+  it("doesn't keep a Node.js process alive with the timer of its wait for a sync", async (t) => {
+    await activate()
+    kvHeightTimings.recoveryTimeoutMs = 60_000
+    const release = holdSyncs()
+    const before = syncs.count
+    const timeouts = t.mock.method(globalThis, 'setTimeout')
+    let pending: Promise<string>
+    try {
+      pending = recover(needs(START_HEIGHT + 1).attempt)
+      await until(() => syncs.count === before + 1, 'the recovery sync')
+    } finally {
+      timeouts.mock.restore()
+    }
+    const timers = timeouts.mock.calls
+      .filter(({ arguments: args }) => args[1] === 60_000)
+      .map(({ result }) => result as ReturnType<typeof setTimeout>)
+    assert.strictEqual(timers.length, 1, 'not exactly one wait timer')
+    assert.strictEqual(timers[0].hasRef(), false)
+    setLocalHeight(START_HEIGHT + 1)
+    release()
+    assert.strictEqual(await within(pending, 'the recovery'), 'done')
+  })
+
   it('counts a recovery sync that a filter vetoes as a failed one', async () => {
     await activate()
     kvHeightTimings.waitMs = 20
