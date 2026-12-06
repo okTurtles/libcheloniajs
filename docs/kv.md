@@ -124,6 +124,7 @@ accepts `null` for the default.
 | Wait for incoming events to reach a height (`kv/set`'s `heightWaitMs` default; no wait while the pubsub socket is down) | 1.5 s |
 | One caller's wait for a recovery sync, then it rejects with the original error | 30 s |
 | `kv/set` re-signs after `409`s | at most 5 per call |
+| Random delay before each `kv/set` re-sign after the first | 0.25-0.5 s |
 | Random backoff before each `onconflict` retry | 0-1.5 s |
 
 ### Raw `kv/get` and `kv/set`
