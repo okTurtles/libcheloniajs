@@ -134,15 +134,21 @@ signature error from it, if a resync starts meanwhile.
 
 With default options, the waits of one `kv/set` call add up to at most
 30.5 s (33.5 s with `data` undefined): 1.5 s before its first signature
-(4.5 s with `data` undefined), up to 3.5 s before each of the 5
-re-signs after `409`s (3 s before the first), and up to 6 s before each
-of the 2 retries after `412`s. A resync that starts after one of these
-waits but before its signature adds up to 1.5 s more.
-Its requests, `onconflict` and the sync
-after a `409`, which only `signal` bounds, come on top. Its waits for a
-height or for a sync to end don't keep a Node.js process running (no
-event could end them then): a script whose only pending work is an
-awaited `kv/set` exits during one.
+(4.5 s with `data` undefined), up to 3.5 s before each of the 5 re-signs
+after `409`s (3 s before the first), and up to 6 s before each of the 2
+retries after `412`s. A resync that starts after one of these waits but
+before its signature adds up to 1.5 s more. Its requests, `onconflict`
+and the sync after a `409` come on top. Aborting `signal` ends its
+requests and its wait for that sync at once (the sync goes on);
+`chelonia/reset` does so after its drain, which waits for that sync (up
+to `resetDrainTimeout`). Neither ends `onconflict`: the call settles
+only once it does, and resolves `{ etag: null }` if it returns `false`.
+Bound it yourself: until then, a `queuedSet` holds up the contract's
+public queue, and with it `chelonia/reset`, even past
+`resetDrainTimeout`, like any queued work that never settles. `kv/set`'s
+waits for a height or for a sync to end don't keep a Node.js process
+running (no event could end them then): a script whose only pending work
+is an awaited `kv/set` exits during one.
 
 A conflict value that `kv/set` can't read (in a `412`, or, with `data`
 undefined, in the first GET) ends the call at once with its conflict
@@ -253,7 +259,8 @@ Behaviour changes (see [Contract heights](#contract-heights)):
     is logged and the write goes on. After the sync, failed or not,
     `kv/set` also subscribes the pubsub client again to the contracts it
     lost.
-  - An abort (the caller's `signal`, or `chelonia/reset`) ends the write
+  - An abort (the caller's `signal`, or `chelonia/reset` after its
+    drain, which waits for queued work such as this sync) ends the write
     at once, with the signal's reason (an `AbortError` if the reason
     isn't an `Error`). During the wait for the sync, it skips a sync
     still in the queue; a sync that started runs to completion (unless

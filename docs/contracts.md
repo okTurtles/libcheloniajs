@@ -774,10 +774,11 @@ await sbp('chelonia/reset')
 
 `chelonia/reset(newState?, postCleanupFn?)` drains pending publishes and
 the contracts' queues (after [`resetDrainTimeout`](./configure.md#connection)
-ms it aborts what is still waiting, which rejects with an `AbortError`),
-aborts in-flight messages, clears `rootState.contracts` and
-`rootState.secretKeys`, drops all subscriptions, and emits
-`CHELONIA_RESET` + `CONTRACTS_MODIFIED`.
+ms it aborts what is still waiting, which rejects with an `AbortError`,
+but queued work that never settles, e.g. a hung `chelonia/queueInvocation`
+function, still holds the reset), aborts in-flight messages, clears
+`rootState.contracts` and `rootState.secretKeys`, drops all
+subscriptions, and emits `CHELONIA_RESET` + `CONTRACTS_MODIFIED`.
 
 - The single-argument form accepts **either** `newState` (a
   `ChelRootState` to seed into the root state after the wipe) **or**

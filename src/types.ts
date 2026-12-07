@@ -787,6 +787,9 @@ export type ChelKvGetResult<T = JSONType> = ParsedEncryptedOrUnencryptedMessage<
  *     (`chelonia/kv/update`) relies on this to honour `KV_NOOP` and
  *     to short-circuit empty-data GETs.
  *
+ * Neither the call's `signal` nor `chelonia/reset` ends the wait for it:
+ * the call settles only once it does, so bound it yourself.
+ *
  * NOTE: the type now advertises `false` as a valid return value where
  * previously the type only permitted a tuple. The runtime `if (!result)
  * return false` guard already existed pre-revamp, so a falsy return
