@@ -450,6 +450,7 @@ export default sbp('sbp/selectors/register', {
     // when there is a third contract (for example, a group chatroom) using
     // those rotated keys as foreign keys.
     this.subscriptionSet = new Set()
+    this.identityContractID = undefined
     // KV slot registry — see KV-REVAMPED.md §11.2.
     initKvRuntime(this)
     // pending includes contracts that are scheduled for syncing or in the
@@ -877,6 +878,8 @@ export default sbp('sbp/selectors/register', {
       // scheduled before the reset would fire `chelonia/private/in/sync`
       // against a contract whose state has been torn down.
       clearReprocessDebounceAll()
+      // Belongs to the session, like the keys that sign its authorizations
+      this.identityContractID = undefined
       sbp('chelonia/clearTransientSecretKeys')
       sbp('okTurtles.events/emit', CHELONIA_RESET)
       sbp('okTurtles.events/emit', CONTRACTS_MODIFIED, Array.from(this.subscriptionSet), {
@@ -1215,6 +1218,10 @@ export default sbp('sbp/selectors/register', {
       })
     this.pubsub = createClient(pubsubURL, {
       ...this.config.connectionOptions,
+      // See `chelonia/pubsub/setIdentity`
+      subAuthorization: (channelID) => channelID === this.identityContractID
+        ? buildShelterAuthorizationHeader.call(this, channelID)
+        : undefined,
       handlers: {
         ...options.handlers,
         // Every time we get a REQUEST_TYPE.SUB response, which happens for
@@ -1735,6 +1742,16 @@ export default sbp('sbp/selectors/register', {
       pending: wantedPending,
       oldestPendingSince: oldestPendingSubSince(client, wantedPending)
     }
+  },
+  // Tells the server which contract is the user's identity, so that it can send
+  // the user its own messages (SERVER_MESSAGE). From now on, each SUB to that
+  // contract carries a shelter authorization for it, also after reconnecting.
+  // Call it when the user logs in or a session is restored, before or after
+  // retaining the contract. `null` stops it, and so does `chelonia/reset`.
+  'chelonia/pubsub/setIdentity': function (this: CheloniaContext, contractID: string | null) {
+    this.identityContractID = contractID ?? undefined
+    // Already subscribed, so its SUB went without one
+    if (contractID) this.pubsub?.resub(contractID)
   },
   // resolves when all pending actions for these contractID(s) finish
   'chelonia/contract/wait': function (

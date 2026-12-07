@@ -136,7 +136,8 @@ src/
 │   ├── test-harness.ts   # Test-only fake pubsub server (fake global WebSocket, fault injection) + fake relay
 │   ├── index.test.ts     # Tests for reconnection delay
 │   ├── recovery.test.ts  # Unanswered requests, retry budget, diagnostic logs
-│   └── dead-socket.test.ts # Dead sockets, sleep/wake, offline/online, connection state
+│   ├── dead-socket.test.ts # Dead sockets, sleep/wake, offline/online, connection state
+│   └── server-messages.test.ts # SERVER_MESSAGE handling, SUB authorization, resub()
 └── local-selectors/
     └── index.ts          # External state sync (e.g., Chelonia in service worker → Vuex in tab)
 ```
@@ -188,6 +189,7 @@ chelonia/configure          — Apply CheloniaConfig
 chelonia/reset              — Reset state
 chelonia/connect            — Connect to server
 chelonia/pubsub/status      — Pubsub connection state + contracts missing from the pubsub client
+chelonia/pubsub/setIdentity — Authorize SUBs to the user's identity, for server messages (docs/server-messages.md)
 chelonia/defineContract     — Register a contract definition
 chelonia/contract/sync      — Sync contract state from server
 chelonia/contract/retain    — Increment contract reference count

@@ -386,6 +386,11 @@ export function createFakePubsubServer () {
         deliver(conn, { type: NOTIFICATION_TYPE.PING, data: Date.now() })
       }
     },
+    // Sends `message` to every working connection, like the server's own
+    // messages (SERVER_MESSAGE)
+    broadcast (message: object) {
+      for (const conn of server.openConnections) deliver(conn, message)
+    },
     // Sends `message` to every working connection subscribed to `channelID`
     notify (channelID: string, message: object) {
       for (const conn of subscribersOf(channelID)) deliver(conn, message)

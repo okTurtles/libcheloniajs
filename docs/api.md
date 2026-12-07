@@ -30,6 +30,7 @@ For the authoritative signatures, follow the source links.
 | `chelonia/defineContract` | `src/chelonia.ts` | Register a contract definition (actions / getters / methods / metadata). |
 | `chelonia/pubsub/update` | `src/chelonia.ts` | Reconcile pubsub subscriptions (pending SUBs included) with the subscription set. Auto-called after subscription changes, (re)connections and periodically; call manually if you swap `stateSelector` at runtime. |
 | `chelonia/pubsub/status` | `src/chelonia.ts` | `() => ChelPubSubStatus`: plain-data snapshot of the pubsub connection and of the subscribed contracts it lacks (`missing`) or awaits (`pending`). See [`debugging.md`](./debugging.md#pubsub-connection). |
+| `chelonia/pubsub/setIdentity` | `src/chelonia.ts` | `(contractID \| null)`: from now on, each SUB to the user's identity contract carries a shelter authorization for it, so that the server can send the user its own messages. See [`server-messages.md`](./server-messages.md). |
 | `chelonia/handleEvent` | `src/chelonia.ts` | Hand a raw incoming event string to Chelonia's processing queue. Used by the pubsub client; rarely called directly. |
 | `chelonia/in/processMessage` | `src/chelonia.ts` | Try-applying an `SPMessage`: deep-clones the supplied per-contract `state`, runs `chelonia/private/in/processMessage` against the clone, and returns the mutated copy on success or the original `state` unchanged on failure (errors are caught and logged via `console.warn`). Useful in tests / dry-runs; root state is never touched. (The outgoing-validation path in `publishEvent` calls the private `chelonia/private/in/processMessage` directly.) |
 | `chelonia/queueInvocation` | `src/chelonia.ts` | Queue an SBP invocation on a contract's event queue. Use to ensure work runs after the current sync drains. Rejects with `ChelErrorUnexpected` (`/vetoed/`) if an SBP filter blocks either queue. |
@@ -325,6 +326,7 @@ from `@chelonia/lib/pubsub` (and the package root). See
 | `PUBSUB_RECONNECTION_FAILED` | `(client)` | The client gave up reconnecting (`maxRetries` exhausted). |
 | `PUBSUB_SUBSCRIPTION_SUCCEEDED` | `(client, { channelID })` | The relay confirmed a pending SUB. |
 | `PUBSUB_SUBSCRIPTION_FAILED` | `(client, { channelID, reason })` | The relay rejected a pending SUB (now no longer pending); Chelonia requests it again at its next reconciliation. |
+| `PUBSUB_SERVER_MESSAGE` | `(client, message)` | The server sent the user one of its own messages (a `ServerMessage`). See [`server-messages.md`](./server-messages.md). |
 | `PUBSUB_ERROR` | `(client, error)` | A handler threw, e.g. on an unknown message type (`error` is the message string), or the relay sent a malformed or binary message (`error` is `{ message }`; the client is then destroyed). |
 
 The first `PUBSUB_STATE_CHANGED` (`closed -> connecting`, or
@@ -347,6 +349,7 @@ The most useful exported types and values (re-exported from the package root):
 | `CheloniaConfig` | `src/types.ts` | Top-level configuration object passed to `chelonia/configure`. |
 | `ChelPubSubStatus` | `src/types.ts` | Result of `chelonia/pubsub/status`: `{ state, since: number \| null, wanted: number, missing: string[], pending: string[], oldestPendingSince: number \| null }`. |
 | `PubSubState` / `PubSubStatus` | `src/pubsub/index.ts` | `'connecting' \| 'open' \| 'reconnecting' \| 'offline' \| 'closed'`, and the result of `client.getStatus()`. |
+| `ServerMessage` / `SERVER_MESSAGE_CODE` / `isServerMessage` | `src/pubsub/index.ts` | `{ code: number } \| { text: string }`, the codes the server sends, and a check for one that came over web push. See [`server-messages.md`](./server-messages.md). |
 | `PublishOptions` | `src/internals.ts` (re-exported from `src/chelonia.ts`, reachable from the package root and the `./chelonia` subpath) | Per-call `/out/*` options: `maxAttempts`, `headers`, `billableContractID`, `bearer`, `disableAutoDedup`. |
 | `ChelRegParams` | `src/chelonia.ts` | Argument shape for `chelonia/out/registerContract`. |
 | `ChelActionParams` | `src/chelonia.ts` | Argument shape for `chelonia/out/actionEncrypted` / `actionUnencrypted`. |
