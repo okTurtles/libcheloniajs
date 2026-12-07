@@ -1100,6 +1100,29 @@ describe('chelonia/kv/get', () => {
     }
   })
 
+  // `JSON.parse` reads an overflowing number as ±Infinity, which JSON shows as null
+  it('names a stamp that overflows to Infinity on its cause, unlike a null stamp', async () => {
+    const { contractID, signingKey } = setupContract()
+    setLocalHeight(contractID, 20)
+    let body = ''
+    stubFetch(() => new Response(body, { status: 200, headers: { etag: 'etag-1' } }))
+    const causeMessage = async (literal: string, height: number | null) => {
+      // The stamp is the last property, and JSON.stringify writes ±Infinity as null
+      body = JSON.stringify(signValue(signingKey, 'settings', { x: 1 }, height))
+        .replace(/"height":null}$/, `"height":${literal}}`)
+      assert.ok(body.endsWith(`"height":${literal}}`))
+      const e = await within(
+        sbp('chelonia/kv/get', contractID, 'settings').catch((e: unknown) => e), 'kv/get'
+      )
+      assert.ok(isKvHeightMalformed(e) && isKvHeightMalformed(e.cause), `stamp ${literal}`)
+      return e.cause.message
+    }
+    const stamp = '[chelonia] Invalid height stamp'
+    assert.strictEqual(await causeMessage('1e400', Infinity), `${stamp} Infinity`)
+    assert.strictEqual(await causeMessage('-1e400', -Infinity), `${stamp} -Infinity`)
+    assert.strictEqual(await causeMessage('null', null), `${stamp} null`)
+  })
+
   // Same reason as the publish path: an app should be able to branch on the
   // status without parsing it back out of the message.
   it('reports the HTTP status on `cause`', async () => {
@@ -1200,6 +1223,27 @@ describe('height stamps of detached messages', () => {
         isGenericHeightError,
         `stamp ${typeof height}`
       )
+    }
+  })
+
+  it('names the stamp in its message, also one that JSON would show as another value', () => {
+    const { contractID, signingKey } = setupContract()
+    setLocalHeight(contractID, 20)
+    const signed = signValue(signingKey, 'settings', { x: 1 }, 0)
+    const circular: Record<string, unknown> = {}
+    circular.self = circular
+    const shown: Array<[unknown, string]> = [
+      [null, 'null'], [undefined, 'undefined'], ['abc', '"abc"'], [-1, '-1'], [1.5, '1.5'],
+      [NaN, 'NaN'], [Infinity, 'Infinity'], [-Infinity, '-Infinity'], [10n, '10n'],
+      [-1n, '-1n'], [Symbol('s'), 'Symbol(s)'],
+      // Values that JSON can't show, whatever their toString gives
+      [circular, 'object'], [[1n], 'object'], [{ toJSON () {}, toString: () => '5' }, 'object'],
+      [Object.assign(() => 1, { toString: () => '5' }), 'function']
+    ]
+    for (const [height, text] of shown) {
+      assert.throws(() => parse(contractID, { ...signed, height }), {
+        name: 'ChelErrorInvalidMessageHeight', message: `[chelonia] Invalid height stamp ${text}`
+      }, `stamp ${String(height)}`)
     }
   })
 

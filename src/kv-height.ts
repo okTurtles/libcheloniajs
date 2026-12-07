@@ -37,7 +37,14 @@ export function readHeightStamp (
   if (typeof height === 'number' && Number.isSafeInteger(height) && height >= 0) return height
   let shown: string
   try {
-    shown = String(JSON.stringify(stamp))
+    // JSON shows NaN and ±Infinity as null, and a BigInt shown as `10` would read as a
+    // valid height. Other values JSON can't show get their type, as String() could make
+    // them read as another stamp (`[1n]` as 1); only a symbol's String() is safe.
+    shown = typeof stamp === 'bigint'
+      ? `${stamp}n`
+      : typeof stamp === 'number' && !Number.isFinite(stamp)
+        ? String(stamp)
+        : JSON.stringify(stamp) ?? (typeof stamp === 'symbol' ? String(stamp) : typeof stamp)
   } catch {
     shown = typeof stamp
   }
