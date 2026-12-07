@@ -691,7 +691,7 @@ describe('KV writes during a contract resync', () => {
     ['has replayed the keys, not the height', START_HEIGHT - 1, 0],
     ['has replayed up to the height of the value', START_HEIGHT, 1]
   ] as const) {
-    it(`kv/set with heightWaitMs 0, a resync that ${title}: success or a height error`, async () => {
+    it(`kv/set with heightWaitMs 0, a resync that ${title}: rejects with a height error`, async () => {
       writeAsDeviceB('names', ['a'])
       await activate()
       const release = holdSyncs()
@@ -724,7 +724,9 @@ describe('KV writes during a contract resync', () => {
       assert.ok(resyncing())
       release()
       await within(resynced!, 'the resync')
-      for (const { error } of outcomes) assert.ok(!error || isKvHeightAhead(error), String(error))
+      for (const { value, error } of outcomes) {
+        assert.ok(isKvHeightAhead(error), String(error ?? `resolved ${JSON.stringify(value)}`))
+      }
       assert.deepStrictEqual(server.posts().map(({ status }) => status), [412])
       // A value decoded against the state replayed so far
       assert.strictEqual(calls, decoded)
