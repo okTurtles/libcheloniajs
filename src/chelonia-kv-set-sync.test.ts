@@ -20,9 +20,9 @@ import { ChelErrorKvMaxAttempts } from './internal-errors.js'
 import { REQUEST_TYPE } from './pubsub/index.js'
 import type { PubSubClient } from './pubsub/index.js'
 import {
-  captureConsole, connectChelonia, createFakePubsubServer, createFakeRelay, handledEvents,
-  keepQueueBusy, kvConflict, localHeight, loseInPubsub, retainedContract, staleContract, subscribed,
-  waitFor
+  captureConsole, connectChelonia, createFakePubsubServer, createFakeRelay, createTestContract,
+  handledEvents, keepQueueBusy, kvConflict, localHeight, loseInPubsub, retainedContract, sleep,
+  staleContract, storeSecretKeys, subscribed, waitFor
 } from './pubsub/test-harness.js'
 import type { RelayRequest, TestContract } from './pubsub/test-harness.js'
 import { within } from './test-utils.js'
@@ -34,6 +34,8 @@ const relay = createFakeRelay({ pubsub: server })
 let logs: ReturnType<typeof captureConsole>
 let pubsub: PubSubClient
 const handled = handledEvents()
+// `hooks.postHandleEvent`, for the test that sets it
+let postHandleEvent: ((message: SPMessage) => void) | undefined
 
 before(async () => {
   server.install()
@@ -44,13 +46,15 @@ before(async () => {
     // No periodic reconcile: a contract that the pubsub client lost stays
     // lost until a `kv/set` that syncs it subscribes to it again, or the next
     // `chelonia/pubsub/update` (e.g. the next retain)
-    pubsubReconcileInterval: 0
+    pubsubReconcileInterval: 0,
+    hooks: { postHandleEvent: (message: SPMessage) => postHandleEvent?.(message) }
   })
 })
 
 afterEach(() => {
   relay.onRequest = undefined
   server.onRequest = undefined
+  postHandleEvent = undefined
 })
 
 after(() => {
@@ -435,5 +439,59 @@ describe('a signal that aborts while kv/set waits for the sync after a 409', () 
     assert.ok(!queueFree, 'waited for the queue')
     await sbp('chelonia/contract/wait', contractID)
     assert.equal(relay.syncsOf(contractID, from), 0)
+  })
+})
+
+// `hooks.postHandleEvent` runs once handleEvent has put a contract's first event
+// in its state, before it sets the contract's height
+describe('kv/set from postHandleEvent on the first event of a first sync', () => {
+  it('signs at that height, then re-signs once the sync, longer than heightWaitMs, ends', async () => {
+    const contract = createTestContract()
+    const { contractID } = contract
+    assert.equal(relay.append(contract.first), 200)
+    relay.postAction(contract, { n: 1 })
+    relay.postAction(contract, { n: 2 })
+    storeSecretKeys(contract)
+    // The first sync gets the first event at once, the others after `open()`
+    let open!: () => void
+    const opened = new Promise<void>((resolve) => { open = resolve })
+    const stamps: unknown[] = []
+    relay.onRequest = (request, init) => {
+      if (isKvWrite(request)) stamps.push(JSON.parse(String(init?.body)).height)
+      if (!request.path.startsWith(`/eventsAfter/${contractID}/`)) return
+      const events = relay.chains.get(contractID)!.map((message) =>
+        JSON.stringify(Buffer.from(JSON.stringify({ message })).toString('base64')))
+      const encoder = new TextEncoder()
+      return new Response(new ReadableStream({
+        async start (controller) {
+          controller.enqueue(encoder.encode(`[${events[0]},`))
+          await opened
+          controller.enqueue(encoder.encode(`${events.slice(1).join(',')}]`))
+          controller.close()
+        }
+      }), { headers: { 'shelter-headinfo-height': String(events.length - 1) } })
+    }
+    let write: ReturnType<typeof settlement> | undefined
+    postHandleEvent = (message) => {
+      if (message.hash() !== contractID) return
+      write = settlement(sbp('chelonia/kv/set', contractID, KEY, 'from the hook', {
+        signingKeyId: contract.CSKid
+      }))
+    }
+    const from = relay.requests.length
+    const retained = sbp('chelonia/contract/retain', contractID) as Promise<unknown>
+    try {
+      assert.ok(await waitFor(() => write), 'the hook did not write')
+      // Past the default `heightWaitMs` (1.5 s)
+      await sleep(2000)
+    } finally {
+      open()
+    }
+    await within(retained, 'the first sync')
+    assert.ok(await waitFor(() => write!.settled), 'kv/set did not end')
+    assert.equal(write!.error, undefined, describeError(write!.error))
+    assert.deepEqual(stamps, ['0', '2'])
+    assert.deepEqual(writeStatuses(from), [409, 204])
+    assert.equal(await kvValue(contractID), 'from the hook')
   })
 })

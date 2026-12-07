@@ -3241,14 +3241,15 @@ export default sbp('sbp/selectors/register', {
         return 0
       }
     }
+    // The contract's keys are in local state, and no resync is replacing them
+    const ready = () => {
+      const state = sbp(this.config.stateSelector)[contractID]
+      return !!state?._vm && !state._volatile?.resyncing
+    }
     // A resync removes the contract's keys and height, then replays its events
     // into a new state object: until it ends, signing fails, and so does
     // decoding a value read before it. Waits up to `heightWaitMs` for it to end
     const resyncEnded = async () => {
-      const ready = () => {
-        const state = sbp(this.config.stateSelector)[contractID]
-        return !!state?._vm && !state._volatile?.resyncing
-      }
       if (this.currentSyncs[contractID]) loadedOrSynced = true
       return ready() || ((await waitForSyncEnd(this, contractID, {
         timeoutMs: heightWaitMs ?? undefined, signal
@@ -3284,6 +3285,14 @@ export default sbp('sbp/selectors/register', {
               `[chelonia/kv] ${label}: ${contractID} is not in local state`
             )
           }
+          throw heightAheadError(this, contractID, key, {
+            requiredHeight: heightAtCall, exact: false, etag: ifMatch ?? null, httpStatus: 0
+          }, { syncing: !!this.currentSyncs[contractID] })
+        }
+        // A release or a resync can run during the await above: check again before signing
+        if (!ready()) continue
+        // The stamp is the registry height: without one, the server would reject it
+        if (localHeight(this, contractID) === undefined) {
           throw heightAheadError(this, contractID, key, {
             requiredHeight: heightAtCall, exact: false, etag: ifMatch ?? null, httpStatus: 0
           }, { syncing: !!this.currentSyncs[contractID] })

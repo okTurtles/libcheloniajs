@@ -773,4 +773,81 @@ describe('KV writes during a contract resync', () => {
       message: `[chelonia/kv] set: ${CONTRACT_ID}::names: ${CONTRACT_ID} is not in local state`
     })
   })
+
+  // With the contract's lane idle, a release or a resync removes the contract at
+  // once, after the call checked it but before it signs
+  it('kv/set rejects a contract whose last reference is released right after the call as not in local state', async () => {
+    await within(sbp('chelonia/contract/retain', CONTRACT_ID) as Promise<unknown>, 'retain')
+    const write = sbp('chelonia/kv/set', CONTRACT_ID, 'names', ['b'], {
+      signingKeyId: keys.cskId, encryptionKeyId: keys.cekId
+    }) as Promise<unknown>
+    const released = sbp('chelonia/contract/release', CONTRACT_ID) as Promise<unknown>
+    assert.ok(!sbp('chelonia/private/state')[CONTRACT_ID])
+    await assert.rejects(within(write, 'kv/set'), {
+      name: 'ChelErrorKvUpdateInvalid',
+      message: `[chelonia/kv] set: ${CONTRACT_ID}::names: ${CONTRACT_ID} is not in local state`
+    })
+    await within(released, 'the release')
+    assert.deepStrictEqual(server.posts(), [])
+  })
+
+  for (const [title, heightWaitMs] of [
+    ['waits for a resync started right after the call, then signs', 60_000],
+    ['rejects with a height error if a resync started right after the call outlasts heightWaitMs', 0]
+  ] as const) {
+    it(`kv/set ${title}`, async () => {
+      await activate()
+      const release = holdSyncs()
+      const write = settle(sbp('chelonia/kv/set', CONTRACT_ID, 'names', ['b'], {
+        signingKeyId: keys.cskId, encryptionKeyId: keys.cekId, heightWaitMs
+      }) as Promise<{ etag: string | null }>)
+      const resynced = resync()
+      assert.ok(resyncing())
+      if (heightWaitMs) {
+        await sleep(20)
+        assert.strictEqual(server.posts().length, 0)
+        release()
+      }
+      const { value, error } = await within(write, 'kv/set')
+      release()
+      await within(resynced, 'the resync')
+      if (heightWaitMs) {
+        assert.deepStrictEqual(value, { etag: server.etagOf('names') }, String(error))
+        assert.deepStrictEqual(server.posts().map(({ status }) => status), [204])
+        return
+      }
+      assert.strictEqual(error?.name, 'ChelErrorKvHeightAhead', String(error))
+      assert.match(error.message, /a sync of it is still running/)
+      assert.deepStrictEqual(error.cause, {
+        requiredHeight: START_HEIGHT,
+        exact: false,
+        localHeight: undefined,
+        etag: null,
+        httpStatus: 0
+      })
+      assert.deepStrictEqual(server.posts(), [])
+    })
+  }
+
+  // The height stamp is the registry height (no library operation was found to
+  // leave the contract's keys without it at signing time)
+  it('kv/set rejects a contract without a registry height with a height error, posting nothing', async () => {
+    const state = sbp('chelonia/private/state')
+    const set = () => within(sbp('chelonia/kv/set', CONTRACT_ID, 'names', ['b'], {
+      signingKeyId: keys.cskId, encryptionKeyId: keys.cekId
+    }) as Promise<unknown>, 'kv/set')
+    const noHeight = (e: Error & { cause?: unknown }) => {
+      assert.strictEqual(e.name, 'ChelErrorKvHeightAhead', String(e))
+      assert.match(e.message, /the local contract is not loaded; sync the contract and retry$/)
+      assert.deepStrictEqual(e.cause, {
+        requiredHeight: 0, exact: false, localHeight: undefined, etag: null, httpStatus: 0
+      })
+      return true
+    }
+    delete state.contracts[CONTRACT_ID].height
+    await assert.rejects(set(), noHeight)
+    delete state.contracts[CONTRACT_ID]
+    await assert.rejects(set(), noHeight)
+    assert.deepStrictEqual(server.posts(), [])
+  })
 })
