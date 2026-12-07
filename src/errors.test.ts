@@ -75,7 +75,8 @@ describe('KV error predicates', () => {
 
   it('reject other errors and non-objects', () => {
     const others: unknown[] = [
-      new ChelErrorInvalidMessageHeight('x'), new Error('x'), { name: 'ChelErrorKvConflictish' },
+      new ChelErrorInvalidMessageHeight('x'), new Error('x'),
+      { name: 'ChelErrorKvConflictish', message: '' },
       'ChelErrorKvHeightAhead', function ChelErrorKvConflict () {}, null, undefined, 0
     ]
     for (const e of others) {
@@ -84,6 +85,25 @@ describe('KV error predicates', () => {
       }
       assert.strictEqual(kvHeightAheadCause(e), undefined)
     }
+  })
+
+  // The narrowed type promises a string `message`
+  it('reject a matching name without a string message', () => {
+    const errors = [
+      new ChelErrorKvHeightAhead('x', { cause }), new ChelErrorKvHeightMalformed('x'),
+      new ChelErrorKvConflict('x'), new ChelErrorKvMaxAttempts('x')
+    ]
+    for (const error of errors) {
+      const { name } = error
+      // A JSON copy of the error: `message` and `cause` aren't enumerable
+      const copies = [{ name }, { name, message: 42 }, JSON.parse(JSON.stringify(error))]
+      for (const e of copies) {
+        for (const [pname, predicate] of Object.entries(predicates)) {
+          assert.ok(!predicate(e), `${pname}(${JSON.stringify(e)})`)
+        }
+      }
+    }
+    assert.strictEqual(kvHeightAheadCause({ name: 'ChelErrorKvHeightAhead', cause }), undefined)
   })
 
   it('check only the error itself, not its causes', () => {

@@ -73,9 +73,11 @@ export const ChelErrorKvHeightMalformed = ChelErrorGenerator(
 
 // Names, not classes: the error may come from another copy of the library or
 // another realm, or be a plain `{ name, message }` such as a slot's `lastError`.
+// The `message` must be a string too, as the narrowed type promises one.
 function hasErrorName<N extends string> (e: unknown, ...names: N[]): e is Error & { name: N } {
-  return typeof e === 'object' && e !== null &&
-    (names as unknown[]).includes((e as { name?: unknown }).name)
+  if (typeof e !== 'object' || e === null) return false
+  const candidate = e as { name?: unknown; message?: unknown }
+  return typeof candidate.message === 'string' && (names as unknown[]).includes(candidate.name)
 }
 
 export function isKvHeightAhead (e: unknown): e is Error & {

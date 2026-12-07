@@ -78,7 +78,8 @@ The KV selectors report these cases with their own errors. Check them
 with the predicates exported from the package root. They compare
 names, so they work across realms and library copies, but they only
 look at `e` itself: `findErrorCause(e, isKvHeightAhead)` finds one
-wrapped in your own errors.
+wrapped in your own errors. An object without a string `message` never
+matches.
 
 | Error | Predicate | Meaning |
 |---|---|---|
