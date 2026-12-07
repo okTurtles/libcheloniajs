@@ -22,7 +22,7 @@ import {
   CHELONIA_KV_UPDATED,
   CHELONIA_KV_VALIDATION_ERROR
 } from './events.js'
-import { isKvMaxAttempts } from './internal-errors.js'
+import { isKvMaxAttempts, kvConflictText } from './internal-errors.js'
 import { notifyContractHeight } from './kv-height.js'
 import {
   KV_AUTO_LOAD,
@@ -741,6 +741,29 @@ function normalizeKvConflictCurrentData (
     present: true,
     currentData: assertJsonShape(currentData, `conflict cause ${contractID}::${key}`)
   }
+}
+
+// The final conflict's server value as the slot reads it; left out if it
+// doesn't decode or validate
+function slotConflictError (
+  slot: SlotDefinition,
+  contractID: string,
+  label: string,
+  e: unknown
+): Error {
+  const cause = kvConflictCause(e)
+  let data: NormalizedKvConflictData = { present: false }
+  try {
+    data = normalizeKvConflictCurrentData(slot, contractID, slot.key, cause)
+  } catch {}
+  return new ChelErrorKvConflict(`[chelonia/kv] ${label} ${kvConflictText(e)}`, {
+    cause: {
+      ...(cause?.currentStatus && { currentStatus: cause.currentStatus }),
+      ...(typeof cause?.requiredHeight === 'number' && { requiredHeight: cause.requiredHeight }),
+      ...(data.present && { currentData: data.currentData }),
+      etag: cause?.etag ?? null
+    }
+  })
 }
 
 // Invoke `onUpdate` with the dispatcher's MUST-NOT-throw contract (both
@@ -2402,9 +2425,9 @@ export default (sbp('sbp/selectors/register', {
   //                                  `schema.parse`. Original Zod
   //                                  error attached on `.cause`.
   //   - `ChelErrorKvConflict`      — `maxAttempts` exhausted on
-  //                                  real 409/412 contention. Last
-  //                                  observed `{ currentData, etag }`
-  //                                  attached on `.cause`.
+  //                                  real 409/412 contention.
+  //                                  `.cause` describes the last
+  //                                  `412` (§3.4).
   //   - `AbortError`               — `signal` aborted. Mirror is
   //                                  unchanged; no event fires.
   //   - other errors propagated verbatim from `chelonia/kv/set` (called
@@ -2592,15 +2615,12 @@ export default (sbp('sbp/selectors/register', {
       let nextValue: JSONType = firstResult.value
       // ----- Step 5: kv/set with onconflict. -----
       throwIfSignalAborted(signal)
-      let lastCurrentData: JSONType | undefined
-      let lastEtag: string | null | undefined
       let sawConflict = false
       const onconflict = async (conflictArgs: {
         currentData: JSONType | undefined;
         etag: string | null | undefined;
       }): Promise<[JSONType, string | undefined]> => {
         const { etag } = conflictArgs
-        lastEtag = etag
         sawConflict = true
         throwIfSignalAborted(signal)
         let currentData: JSONType | undefined
@@ -2649,7 +2669,6 @@ export default (sbp('sbp/selectors/register', {
             )
           }
         }
-        lastCurrentData = basis
         let retried: unknown
         try {
           retried = reducer(basis)
@@ -2701,23 +2720,7 @@ export default (sbp('sbp/selectors/register', {
         // Map the lower-level conflict-exhaustion Error to the public
         // taxonomy (§4.2 step 6 / rejection table).
         if (isKvMaxAttempts(e)) {
-          const cause = kvConflictCause(e)
-          let carriedCurrentData: NormalizedKvConflictData = { present: false }
-          try {
-            carriedCurrentData = normalizeKvConflictCurrentData(slot, contractID, key, cause)
-          } catch {}
-          throw new ChelErrorKvConflict(
-            `[chelonia/kv] update: ${contractID}::${key} ran out of attempts ` +
-            'resolving conflicts',
-            {
-              cause: {
-                currentData: carriedCurrentData.present
-                  ? carriedCurrentData.currentData
-                  : lastCurrentData,
-                etag: cause?.etag ?? lastEtag ?? null
-              }
-            }
-          )
+          throw slotConflictError(slot, contractID, `update: ${contractID}::${key}`, e)
         }
         throw e
       }
@@ -2955,33 +2958,15 @@ export default (sbp('sbp/selectors/register', {
     throwIfSignalAborted(signal)
     // Track on the pending-writes counter (see `update` / `_waitInFlight`).
     incrementPending(this, contractID)
-    let lastEtag: string | null | undefined
-    let lastCurrentData: NormalizedKvConflictData = { present: false }
     let sawConflict = false
     const onconflict = async (conflictArgs: {
       currentData: JSONType;
       etag: string | null;
     }): Promise<[JSONType, string | undefined]> => {
-      // Read `etag` (a plain value) eagerly, but NEVER destructure
-      // `currentData` in the parameter list: the real `chelonia/kv/set`
-      // passes it as a getter that throws on decrypt/signature failure
-      // (chelonia.ts), and parameter-position destructuring would invoke
-      // that getter *before* the try/catch below, rejecting clear with a
-      // raw decode error. Keep the getter access inside the guarded
-      // `normalizeKvConflictCurrentData` call so a failure is swallowed
-      // and clear still writes `null`.
+      // Never reads `currentData` (a getter that throws on decode
+      // failure): the server value doesn't matter
       const etag = conflictArgs.etag
-      lastEtag = etag
       sawConflict = true
-      // Capture the server's observed state so a conflict-exhaustion
-      // rejection can report it (§4.2), matching `update`. Wrapped in
-      // try/catch so a decode/validation failure of server data can't
-      // break clear's own error path; clear still writes `null`.
-      try {
-        lastCurrentData = normalizeKvConflictCurrentData(
-          slot, contractID, key, conflictArgs
-        )
-      } catch {}
       throwIfSignalAborted(signal)
       return [null, typeof etag === 'string' ? etag : undefined] as [JSONType, string | undefined]
     }
@@ -3013,22 +2998,7 @@ export default (sbp('sbp/selectors/register', {
         ) as { etag: string | null }
       } catch (e) {
         if (isKvMaxAttempts(e)) {
-          const cause = kvConflictCause(e)
-          throw new ChelErrorKvConflict(
-              `[chelonia/kv] clear: ${contractID}::${key} ran out of attempts ` +
-              'resolving conflicts',
-              {
-                cause: {
-                  // Report the server's last observed state when it
-                  // surfaced one; otherwise fall back to `null` (clear's
-                  // intended write value) as before.
-                  currentData: lastCurrentData.present
-                    ? lastCurrentData.currentData
-                    : null,
-                  etag: cause?.etag ?? lastEtag ?? null
-                }
-              }
-          )
+          throw slotConflictError(slot, contractID, `clear: ${contractID}::${key}`, e)
         }
         throw e
       }

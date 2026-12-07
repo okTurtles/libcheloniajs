@@ -5,8 +5,8 @@ import { describe, it } from 'node:test'
 import { isKvHeightAhead } from './errors.js'
 import {
   activate, CONTRACT_ID, defineSlot, drainLanes, filterCalls, gateLane, holdGets, holdSyncs,
-  installKvHarness, keys, mirror, server, serverValue, setLocalHeight, sleep, START_HEIGHT, syncs,
-  resync, update, type UpdateOptions, writeAsDeviceB
+  installKvHarness, keys, mirror, restamp, sealValue, server, serverValue, setLocalHeight, sleep,
+  START_HEIGHT, syncs, resync, update, type UpdateOptions, writeAsDeviceB
 } from './kv-height-harness.js'
 import { kvHeightTimings } from './kv-height.js'
 import { until, within } from './test-utils.js'
@@ -182,6 +182,33 @@ const AHEAD = START_HEIGHT + 2
 const appendX = (value: JSONType) => [...(value as string[]), 'x']
 const updateWith = (key: string, options: UpdateOptions = {}) =>
   update(key, appendX, options)
+const clear = (key: string, options?: Omit<UpdateOptions, 'updater' | 'ifMatch'>) =>
+  within(sbp('chelonia/kv/clear', CONTRACT_ID, key, options) as Promise<void>, `clear of ${key}`)
+
+// The slot writes that report kv/set's conflict error, on `names`
+const namesWrites = (maxAttempts: number) => [
+  ['update', () => updateWith('names', { maxAttempts })],
+  ['clear', () => clear('names', { maxAttempts })]
+] as const
+
+// The next requests for `names` get `answers` (as from a proxy in front of the
+// server); returns their methods
+const answerNames = (...answers: (() => Response)[]): string[] => {
+  const methods: string[] = []
+  const handle = server.handle
+  server.handle = async (url, init) => {
+    if (!answers.length || !url.endsWith('/names')) return handle(url, init)
+    methods.push(init?.method ?? 'GET')
+    return answers.shift()!()
+  }
+  return methods
+}
+
+// A 412 with `data` as another device stored it, without an etag unless given
+const conflictWith = (data: JSONType, etag?: string) => () =>
+  new Response(JSON.stringify(sealValue('names', data, String(START_HEIGHT))), {
+    status: 412, headers: etag ? { etag } : {}
+  })
 
 describe('Slot writes and contract heights', () => {
   installKvHarness()
@@ -230,6 +257,148 @@ describe('Slot writes and contract heights', () => {
       [409, String(START_HEIGHT)], [204, String(AHEAD)]
     ])
     assert.strictEqual(syncs.count, before + 1)
+  })
+
+  it('reports the final conflict\'s value, as the slot reads it', async () => {
+    const schema = {
+      parse: (value: unknown) => {
+        if (!Array.isArray(value)) throw new Error('not a list')
+        return value.map(String)
+      }
+    }
+    defineSlot({ key: 'names', defaultValue: [], schema })
+    await activate()
+    const conflict = (cause: unknown) => (e: Error) => {
+      assert.strictEqual(e.name, 'ChelErrorKvConflict')
+      assert.deepStrictEqual(e.cause, cause)
+      return true
+    }
+    let etag = writeAsDeviceB('names', [1])
+    await assert.rejects(updateWith('names', { maxAttempts: 1 }), conflict({
+      currentStatus: 'present', currentData: ['1'], etag
+    }))
+    // An invalid final value is left out, even after a valid one
+    const posted = server.posts().length
+    server.onPost = () => {
+      if (server.posts().length === posted + 2) etag = writeAsDeviceB('names', 'oops')
+    }
+    await assert.rejects(updateWith('names', { maxAttempts: 2 }), (e: Error) =>
+      conflict({ currentStatus: 'present', etag })(e))
+  })
+
+  it("says when a conflict's value can't be read, rather than that attempts ran out", async () => {
+    defineSlot({ key: 'names', defaultValue: [] })
+    await activate()
+    const writes = [
+      ['update', () => updateWith('names', { maxAttempts: 5 })],
+      ['clear', () => clear('names', { maxAttempts: 5 })]
+    ] as const
+    for (const [op, write] of writes) {
+      const posted = server.posts().length
+      let etag = ''
+      server.onPost = (key) => { server.onPost = undefined; etag = server.put(key, 'not json') }
+      await assert.rejects(write(), (e: Error) => {
+        assert.strictEqual(e.name, 'ChelErrorKvConflict')
+        assert.strictEqual(e.message,
+          `[chelonia/kv] ${op}: ${CONTRACT_ID}::names got a server value that can't be read`)
+        assert.deepStrictEqual(e.cause, { etag })
+        return true
+      })
+      assert.strictEqual(server.posts().length, posted + 1, op)
+    }
+  })
+
+  it("reports a final value it can't read as such, not an earlier conflict's value or etag", async () => {
+    defineSlot({ key: 'names', defaultValue: [] })
+    await activate()
+    for (const [op, write] of namesWrites(2)) {
+      // A 412 with a value, then one with neither body nor etag whose
+      // recovery GET gets a body that isn't JSON
+      const methods = answerNames(conflictWith(['a'], '"a"'),
+        () => new Response('', { status: 412 }), () => new Response('not json'))
+      await assert.rejects(write(), (e: Error) => {
+        assert.strictEqual(e.name, 'ChelErrorKvConflict')
+        assert.strictEqual(e.message,
+          `[chelonia/kv] ${op}: ${CONTRACT_ID}::names got a server value that can't be read`)
+        assert.deepStrictEqual(e.cause, { etag: null })
+        return true
+      })
+      assert.deepStrictEqual(methods, ['POST', 'POST', 'GET'], op)
+    }
+  })
+
+  it("keeps a final conflict's missing etag as null, not an earlier conflict's", async () => {
+    defineSlot({ key: 'names', defaultValue: [] })
+    await activate()
+    const cause = { currentStatus: 'present', currentData: ['b'], etag: null }
+    for (const [op, write] of namesWrites(2)) {
+      // A 412 with a value, then one with another value but no etag
+      const methods = answerNames(conflictWith(['a'], '"a"'), conflictWith(['b']))
+      await assert.rejects(write(), (e: Error) => {
+        assert.strictEqual(e.name, 'ChelErrorKvConflict')
+        assert.deepStrictEqual(e.cause, cause, op)
+        return true
+      })
+      assert.deepStrictEqual(methods, ['POST', 'POST'], op)
+    }
+  })
+
+  it('reports a final value that is absent, or cleared, as the slot reads it', async () => {
+    defineSlot({ key: 'names', defaultValue: [] })
+    await activate()
+    const absent = { currentStatus: 'absent', currentData: undefined, etag: null }
+    for (const [op, write] of namesWrites(2)) {
+      // A 412 with a value, then one with neither body nor etag whose
+      // recovery GET finds no value
+      const methods = answerNames(conflictWith(['a'], '"a"'),
+        () => new Response('', { status: 412 }), () => new Response(null, { status: 404 }))
+      await assert.rejects(write(), (e: Error) => {
+        assert.strictEqual(e.name, 'ChelErrorKvConflict')
+        assert.deepStrictEqual(e.cause, absent, op)
+        return true
+      })
+      assert.deepStrictEqual(methods, ['POST', 'POST', 'GET'], op)
+      // Another device stores ['a'], then clears the key before the second
+      // POST: the slot reads the cleared value as its default
+      writeAsDeviceB('names', ['a'])
+      let posts = 0
+      let etag = ''
+      server.onPost = () => { if (++posts === 2) etag = writeAsDeviceB('names', null) }
+      await assert.rejects(write(), (e: Error) => {
+        assert.strictEqual(e.name, 'ChelErrorKvConflict')
+        assert.deepStrictEqual(e.cause, { currentStatus: 'present', currentData: [], etag }, op)
+        return true
+      })
+      server.onPost = undefined
+      assert.strictEqual(posts, 2, op)
+    }
+  })
+
+  it("clear reports the final conflict's value, or why it can't verify it", async () => {
+    defineSlot({ key: 'names', defaultValue: [] })
+    await activate()
+    // A 412 with ['a'], then one with what `writeFinal` stores
+    const clearAfter = async (writeFinal: () => string, cause: (etag: string) => object) => {
+      writeAsDeviceB('names', ['a'])
+      let posts = 0
+      let etag = ''
+      server.onPost = () => { if (++posts === 2) etag = writeFinal() }
+      await assert.rejects(clear('names', { maxAttempts: 2 }), (e: Error) => {
+        assert.strictEqual(e.name, 'ChelErrorKvConflict')
+        assert.deepStrictEqual(e.cause, cause(etag))
+        return true
+      })
+      assert.strictEqual(posts, 2)
+    }
+    await clearAfter(() => writeAsDeviceB('names', ['b']), (etag) =>
+      ({ currentStatus: 'present', currentData: ['b'], etag }))
+    await clearAfter(() => {
+      writeAsDeviceB('names', ['b'])
+      return restamp('names', 'not a height')
+    }, (etag) => ({ currentStatus: 'malformed', etag }))
+    // Last: the server stays at that height
+    await clearAfter(() => writeAsDeviceB('names', ['b'], AHEAD), (etag) =>
+      ({ currentStatus: 'ahead', requiredHeight: AHEAD, etag }))
   })
 
   it('an abort during its POST rejects at once, and the server may still store the write', async () => {

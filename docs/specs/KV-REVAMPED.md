@@ -731,7 +731,7 @@ same events; the only difference is who authors the reducer.
 | `ChelErrorKvSlotUnknown` | No slot is registered for the resolved `(contractType, key)`, or `contractID` isn't synced. |
 | `ChelErrorKvUpdateInvalid` | Neither `updater` nor `value` was provided; **or** both were provided; **or** `value` was provided but the slot has no `defaultUpdater`; **or** the reducer threw, or returned `null` / `undefined` (use `KV_NOOP` to abort a write explicitly). The first three cases reject synchronously before any network or mirror access; reducer-side faults reject after the reducer runs but before the network write. The original thrown value (if any) is preserved on `.cause`. |
 | `ChelErrorKvValidation` | The reducer's output failed `schema.parse`, or the server's `currentData` on a conflict retry failed `schema.parse`. The underlying issue is attached as `.cause`. |
-| `ChelErrorKvConflict` | All `maxAttempts` attempts hit a `412` and the reducer kept producing a new value (i.e. real contention, not malformed data), or a `412` value couldn't be read (§3.4). The last server `currentData` and `etag` are attached on `.cause` (the same convention the journal uses for `ChelErrorJournalCorrupt`). |
+| `ChelErrorKvConflict` | All `maxAttempts` attempts hit a `412` and the reducer kept producing a new value (i.e. real contention, not malformed data), or a `412` value couldn't be read (§3.4). `.cause` (`KvConflictCause`) describes the last `412` only (§3.4), with `currentData` as the slot reads it (left out if it fails `schema.parse`). |
 | `ChelErrorKvHeightAhead` / `ChelErrorKvHeightMalformed` | The server value can't be verified (§3.4): the contract didn't reach its height in time, or its stamp is malformed (`clear` overwrites it). |
 | `AbortError` | `signal` was aborted. Mirror is unchanged; no event fires. |
 | underlying network / HTTP errors | Propagated verbatim from `chelonia/kv/set` for non-409/412 failures (e.g. 5xx, offline). The mirror is not updated by the rejected call and `status` is **not** flipped to `'error'` (that state is reserved for *load* failures). If the server committed an ambiguous write before the failure surfaced, the later pubsub notification can still reconcile the mirror as a `reason: 'remote'` update. |
@@ -2226,9 +2226,8 @@ cleared *before* emit with `added: []` and a populated `removed` list.
    → event → `onUpdate`. The pubsub echo of this write carries the
    same CID in its `cid` field, so `_handleRemote` drops it (§4.9).
    On exhaustion of `maxAttempts`, reject with
-   `ChelErrorKvConflict` carrying the last seen `currentData` and
-   `etag` (`.cause` carries the conflict detail in the
-   `ChelErrorGenerator` convention used by `ChelErrorJournalCorrupt`).
+   `ChelErrorKvConflict`, whose `.cause` describes the last `412`
+   (§3.4).
    Propagate `AbortError` from `signal`. Non-409/412 HTTP errors
    propagate verbatim from `queuedSet` without flipping `status` to
    `'error'` (per §4.2 / §4.9: `'error'` is reserved for load/validation
@@ -2480,8 +2479,8 @@ Mirror the structure of `src/journal.test.ts`:
     `KV_ECHO_CID_MAX` evicts the earliest-expiry entry first (backstop
     path).
 19. `chelonia/kv/update` rejection taxonomy: a synthesised exhaustion
-    of `maxAttempts` rejects with `ChelErrorKvConflict` (with the
-    last `currentData` / `etag` attached on `.cause`); a synthesised
+    of `maxAttempts` rejects with `ChelErrorKvConflict` (`.cause`
+    describing the last `412`); a synthesised
     5xx rejects with the underlying error and leaves `status`
     unchanged; `signal.abort()` rejects with `AbortError` and the
     mirror is unchanged.
