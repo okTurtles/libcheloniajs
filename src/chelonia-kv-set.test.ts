@@ -907,25 +907,40 @@ describe('chelonia/kv/set', () => {
     }
   })
 
-  it('waits a random 0.25-0.5 s before each re-sign after the first', async () => {
-    const { contractID, signingKeyId } = setupContract()
-    // The shortest delays, 250 ms
-    Math.random = () => 0
-    const times: number[] = []
-    // Each write finds the server one event further along, until 400 ms after the first re-sign
-    const posts = recordPosts((n) => {
-      times.push(performance.now())
-      if (n > 1 && times[n] - times[1] >= 400) return accepted()
-      setLocalHeight(contractID, n + 2)
-      return staleStamp()
-    })
-    const result = await within(sbp('chelonia/kv/set', contractID, 'settings', { x: 1 }, {
-      signingKeyId
-    }), 'kv/set')
-    assert.deepStrictEqual(result, { etag: 'cid-ok' })
-    assert.deepStrictEqual(posts.map(({ height }) => height), ['1', '2', '3', '4'])
-    const gaps = times.slice(1).map((time, i) => Math.round(time - times[i]))
-    assert.ok(gaps[0] < 150 && gaps[1] >= 245 && gaps[2] >= 245, `gaps ${gaps}`)
+  it('waits a random 0.25-0.5 s before each re-sign after the first', async (t) => {
+    // The shortest and the longest delays
+    for (const [random, delay] of [[0, 250], [0.999, 500]] as const) {
+      const { contractID, signingKeyId } = setupContract()
+      Math.random = () => random
+      // Only kv/set sets timers between the POSTs: no pubsub client or harness here, and the
+      // height that each 409 needs is already reached (no wait timer)
+      const timers = t.mock.method(globalThis, 'setTimeout')
+      // When each POST came, and how many timers had been set by then
+      const times: number[] = []
+      const marks: number[] = []
+      // Each write finds the server one event further along, until the third re-sign
+      const posts = recordPosts((n) => {
+        times.push(performance.now())
+        marks.push(timers.mock.callCount())
+        if (n === 3) return accepted()
+        setLocalHeight(contractID, n + 2)
+        return staleStamp()
+      })
+      const result = await within(sbp('chelonia/kv/set', contractID, 'settings', { x: 1 }, {
+        signingKeyId
+      }), 'kv/set')
+      timers.mock.restore()
+      assert.deepStrictEqual(result, { etag: 'cid-ok' })
+      assert.deepStrictEqual(posts.map(({ height }) => height), ['1', '2', '3', '4'])
+      // The timers set between two POSTs: none before the first re-sign (a wall-clock
+      // bound would fail whenever the event loop is late), one delay before each other
+      const delays = marks.slice(1).map((mark, i) =>
+        timers.mock.calls.slice(marks[i], mark).map(({ arguments: args }) => args[1]))
+      assert.deepStrictEqual(delays, [[], [delay], [delay]])
+      // ...that kv/set waits for: an event loop running late only makes gaps longer
+      const gaps = times.slice(1).map((time, i) => Math.round(time - times[i]))
+      assert.ok(gaps[1] >= delay - 5 && gaps[2] >= delay - 5, `gaps ${gaps}`)
+    }
   })
 
   it('ends the re-sign delay at once when the caller aborts', async () => {
