@@ -405,6 +405,14 @@ export function createFakePubsubServer () {
         (type === undefined || msg.type === type) &&
         (channelID === undefined || msg.channelID === channelID)
       )
+    },
+    // The `authorization` of each SUB to `channelID`, from the frame at index
+    // `from` on (take `server.frames.length` before a step). An index, not a
+    // time: a frame sent in the same millisecond would count too.
+    subAuthorizations (channelID: string, from = 0): unknown[] {
+      return frames.slice(from)
+        .filter(({ msg }) => msg.type === REQUEST_TYPE.SUB && msg.channelID === channelID)
+        .map(({ msg }) => msg.authorization)
     }
   }
   return server

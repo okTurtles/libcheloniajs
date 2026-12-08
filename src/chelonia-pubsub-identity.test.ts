@@ -11,7 +11,6 @@ import { after, afterEach, before, beforeEach, describe, it } from 'node:test'
 
 import './chelonia.js'
 import './internals.js'
-import { REQUEST_TYPE } from './pubsub/index.js'
 import type { PubSubClient } from './pubsub/index.js'
 import {
   captureConsole, connectChelonia, createFakePubsubServer, createFakeRelay, createTestContract,
@@ -47,14 +46,6 @@ after(() => {
   server.uninstall()
 })
 
-// Where the frames sent from now on start
-const mark = () => server.frames.length
-
-// The `authorization` of each SUB to `contractID` sent since `from`
-const authorizations = (contractID: string, from = 0) => server.frames.slice(from)
-  .filter(({ msg }) => msg.type === REQUEST_TYPE.SUB && msg.channelID === contractID)
-  .map(({ msg }) => msg.authorization)
-
 // Drops the connection and waits until the new one has subscribed again
 async function reconnect (contractIDs: string[]) {
   server.killClients()
@@ -66,30 +57,30 @@ describe('chelonia/pubsub/setIdentity', () => {
   it('sends the SUB to the identity again with an authorization, then every SUB has one', async () => {
     const identity = await retainedContract(relay, pubsub)
     const other = await retainedContract(relay, pubsub)
-    assert.deepEqual(authorizations(identity.contractID), [undefined])
+    assert.deepEqual(server.subAuthorizations(identity.contractID), [undefined])
 
-    let from = mark()
+    let from = server.frames.length
     sbp('chelonia/pubsub/setIdentity', identity.contractID)
-    const [first, ...rest] = authorizations(identity.contractID, from)
+    const [first, ...rest] = server.subAuthorizations(identity.contractID, from)
     assert.deepEqual(rest, [])
     assert.equal(verifyShelterAuthorizationHeader(first as string), identity.contractID)
 
-    from = mark()
+    from = server.frames.length
     await reconnect([identity.contractID, other.contractID])
-    const [again] = authorizations(identity.contractID, from)
+    const [again] = server.subAuthorizations(identity.contractID, from)
     assert.equal(verifyShelterAuthorizationHeader(again as string), identity.contractID)
     // A new one each time, since the server only accepts a recent one
     assert.notEqual(again, first)
-    assert.deepEqual(authorizations(other.contractID), [undefined, undefined])
+    assert.deepEqual(server.subAuthorizations(other.contractID), [undefined, undefined])
   })
 
   it('carries over to a new pubsub client', async () => {
     const identity = await retainedContract(relay, pubsub)
     sbp('chelonia/pubsub/setIdentity', identity.contractID)
-    const from = mark()
+    const from = server.frames.length
     pubsub = sbp('chelonia/connect')
     assert.ok(await waitFor(subscribed(pubsub, [identity.contractID])), 'not subscribed')
-    const [authorization] = authorizations(identity.contractID, from)
+    const [authorization] = server.subAuthorizations(identity.contractID, from)
     assert.equal(verifyShelterAuthorizationHeader(authorization as string), identity.contractID)
   })
 
@@ -97,9 +88,9 @@ describe('chelonia/pubsub/setIdentity', () => {
     const identity = await retainedContract(relay, pubsub)
     sbp('chelonia/pubsub/setIdentity', identity.contractID)
     sbp('chelonia/pubsub/setIdentity', null)
-    const from = mark()
+    const from = server.frames.length
     await reconnect([identity.contractID])
-    assert.deepEqual(authorizations(identity.contractID, from), [undefined])
+    assert.deepEqual(server.subAuthorizations(identity.contractID, from), [undefined])
   })
 
   it('stops with chelonia/reset, e.g. when logging out', async () => {
@@ -107,11 +98,11 @@ describe('chelonia/pubsub/setIdentity', () => {
     sbp('chelonia/pubsub/setIdentity', identity.contractID)
     await sbp('chelonia/reset')
     // The same user logs in again, before the app sets the identity again
-    const from = mark()
+    const from = server.frames.length
     storeSecretKeys(identity)
     await sbp('chelonia/contract/retain', identity.contractID)
     assert.ok(await waitFor(subscribed(pubsub, [identity.contractID])), 'not subscribed')
-    assert.deepEqual(authorizations(identity.contractID, from), [undefined])
+    assert.deepEqual(server.subAuthorizations(identity.contractID, from), [undefined])
   })
 
   it('set before the contract is retained, its first SUB has one', async () => {
@@ -123,7 +114,7 @@ describe('chelonia/pubsub/setIdentity', () => {
     storeSecretKeys(identity)
     await sbp('chelonia/contract/retain', identity.contractID)
     assert.ok(await waitFor(subscribed(pubsub, [identity.contractID])), 'not subscribed')
-    const [authorization, ...rest] = authorizations(identity.contractID)
+    const [authorization, ...rest] = server.subAuthorizations(identity.contractID)
     assert.deepEqual(rest, [])
     assert.equal(verifyShelterAuthorizationHeader(authorization as string), identity.contractID)
   })
@@ -135,7 +126,7 @@ describe('chelonia/pubsub/setIdentity', () => {
     const warnings = logs.fromNow()
     await sbp('chelonia/contract/retain', identity.contractID)
     assert.ok(await waitFor(subscribed(pubsub, [identity.contractID])), 'not subscribed')
-    assert.deepEqual(authorizations(identity.contractID), [undefined])
+    assert.deepEqual(server.subAuthorizations(identity.contractID), [undefined])
     assert.equal(warnings.grep(/without an authorization: .*Missing secret #sak/).length, 1)
   })
 })

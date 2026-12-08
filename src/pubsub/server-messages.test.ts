@@ -52,15 +52,6 @@ after(() => {
 
 const serverMessage = (data: unknown) => ({ type: NOTIFICATION_TYPE.SERVER_MESSAGE, data })
 
-// Where the frames sent from now on start, for `authorizations()`. Counted
-// rather than timed: a frame sent in the same millisecond would count too.
-const mark = () => server.frames.length
-
-// The `authorization` of each SUB to `channelID` sent since `from`
-const authorizations = (channelID: string, from = 0) => server.frames.slice(from)
-  .filter(({ msg }) => msg.type === REQUEST_TYPE.SUB && msg.channelID === channelID)
-  .map(({ msg }) => msg.authorization)
-
 // A client that sends `auth-<n>` with each SUB to `identity.channelID`, once
 // that is set, like Chelonia once the app has called
 // `chelonia/pubsub/setIdentity`
@@ -117,7 +108,7 @@ describe('server messages', () => {
 
 describe('subAuthorization', () => {
   it('goes with each SUB to its channel only, built again each time', async () => {
-    const since = mark()
+    const since = server.frames.length
     const { client, identity } = setupWithIdentity({ opRetryInterval: 20 })
     identity.channelID = 'identity'
     // The first SUB to the identity goes unanswered, so it is sent again
@@ -130,30 +121,30 @@ describe('subAuthorization', () => {
     client.sub('identity')
     client.sub('other')
     assert.ok(await waitFor(subscribed(client, ['identity', 'other'])))
-    assert.deepEqual(authorizations('identity', since), ['auth-1', 'auth-2'])
-    assert.deepEqual(authorizations('other', since), [undefined])
+    assert.deepEqual(server.subAuthorizations('identity', since), ['auth-1', 'auth-2'])
+    assert.deepEqual(server.subAuthorizations('other', since), [undefined])
 
     client.setKvFilter('identity', ['key'])
     assert.ok(await waitFor(() => server.framesOf(REQUEST_TYPE.KV_FILTER, 'identity').length))
     assert.equal(server.framesOf(REQUEST_TYPE.KV_FILTER, 'identity')[0].msg.authorization, undefined)
 
     // And on the next connection
-    const reconnection = mark()
+    const reconnection = server.frames.length
     server.killClients()
-    assert.ok(await waitFor(() => authorizations('identity', reconnection).length))
-    assert.deepEqual(authorizations('identity', reconnection), ['auth-3'])
-    assert.deepEqual(authorizations('other', reconnection), [undefined])
+    assert.ok(await waitFor(() => server.subAuthorizations('identity', reconnection).length))
+    assert.deepEqual(server.subAuthorizations('identity', reconnection), ['auth-3'])
+    assert.deepEqual(server.subAuthorizations('other', reconnection), [undefined])
   })
 
   it('a failing one doesn\'t hold up the SUB', async () => {
-    const since = mark()
+    const since = server.frames.length
     const warnings = logs.fromNow()
     const { client } = setup({
       subAuthorization: () => { throw new Error('Missing #sak') }
     })
     client.sub('identity')
     assert.ok(await waitFor(subscribed(client, ['identity'])))
-    assert.deepEqual(authorizations('identity', since), [undefined])
+    assert.deepEqual(server.subAuthorizations('identity', since), [undefined])
     assert.equal(
       warnings.grep(/Subscribing to identity without an authorization: .*Missing #sak/).length, 1
     )
@@ -165,10 +156,10 @@ describe('resub()', () => {
     const { client, identity } = setupWithIdentity()
     client.sub('identity')
     assert.ok(await waitFor(subscribed(client, ['identity'])))
-    const since = mark()
+    const since = server.frames.length
     identity.channelID = 'identity'
     client.resub('identity')
-    assert.deepEqual(authorizations('identity', since), ['auth-1'])
+    assert.deepEqual(server.subAuthorizations('identity', since), ['auth-1'])
     // The server answers it like any SUB, and nothing else happens
     await sleep(50)
     assert.ok(client.subscriptionSet.has('identity'))
@@ -183,7 +174,7 @@ describe('resub()', () => {
     client.sub('identity')
     identity.channelID = 'identity'
     client.resub('identity')
-    assert.deepEqual(authorizations('identity'), [undefined, 'auth-1'])
+    assert.deepEqual(server.subAuthorizations('identity'), [undefined, 'auth-1'])
     assert.ok(await waitFor(subscribed(client, ['identity'])))
     await sleep(100)
     assert.deepEqual(subscriptions, ['identity'])
@@ -193,7 +184,7 @@ describe('resub()', () => {
     const { client, identity } = setupWithIdentity()
     identity.channelID = 'identity'
     assert.ok(await waitFor(isOpen(client)))
-    const since = mark()
+    const since = server.frames.length
     client.resub('identity')
 
     client.sub('left')
@@ -204,8 +195,8 @@ describe('resub()', () => {
     identity.channelID = 'left'
     client.resub('left')
     await sleep(20)
-    assert.deepEqual(authorizations('identity', since), [])
-    assert.deepEqual(authorizations('left', since), [undefined])
+    assert.deepEqual(server.subAuthorizations('identity', since), [])
+    assert.deepEqual(server.subAuthorizations('left', since), [undefined])
     assert.equal(client.subscriptionSet.has('identity'), false)
   })
 
@@ -215,13 +206,13 @@ describe('resub()', () => {
     assert.ok(await waitFor(subscribed(client, ['identity'])))
     server.stallNewConnections()
     server.killClients()
-    const since = mark()
+    const since = server.frames.length
     identity.channelID = 'identity'
     client.resub('identity')
-    assert.deepEqual(authorizations('identity', since), [])
+    assert.deepEqual(server.subAuthorizations('identity', since), [])
     server.pass()
     assert.ok(await waitFor(isOpen(client)))
     assert.ok(await waitFor(subscribed(client, ['identity'])))
-    assert.deepEqual(authorizations('identity', since), ['auth-1'])
+    assert.deepEqual(server.subAuthorizations('identity', since), ['auth-1'])
   })
 })
