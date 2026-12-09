@@ -218,6 +218,194 @@ describe('journal: defaultDiff', () => {
   })
 })
 
+describe('journal: defaultDiff array alignment', () => {
+  // A chat-message-shaped element; `msg(i)` is a fresh object every call,
+  // as in recorded states, so no comparison can short-circuit on identity.
+  const msg = (i: number) => ({ hash: `h${i}`, height: i, from: `u${i % 3}`, text: `text ${i}` })
+  const msgs = (start: number, n: number) => Array.from({ length: n }, (_, k) => msg(start + k))
+
+  const assertRoundTrip = (before: unknown, after: unknown): JournalPatch[] => {
+    const patch = defaultDiff(before, after)
+    assert.deepStrictEqual(defaultApplyPatch(before, patch), cloneValue(after))
+    const persisted = JSON.parse(JSON.stringify(patch)) as JournalPatch[]
+    assert.deepStrictEqual(
+      defaultApplyPatch(JSON.parse(JSON.stringify(before)), persisted),
+      JSON.parse(JSON.stringify(after))
+    )
+    return patch
+  }
+
+  it('encodes a ring-buffer shift of objects as remove + add', () => {
+    assert.deepStrictEqual(assertRoundTrip({ messages: msgs(0, 5) }, { messages: msgs(1, 5) }), [
+      { op: 'remove', path: '/messages/0' },
+      { op: 'add', path: '/messages/4', value: msg(5) }
+    ])
+    assert.deepStrictEqual(assertRoundTrip({ messages: msgs(0, 5) }, { messages: msgs(2, 5) }), [
+      { op: 'remove', path: '/messages/1' },
+      { op: 'remove', path: '/messages/0' },
+      { op: 'add', path: '/messages/3', value: msg(5) },
+      { op: 'add', path: '/messages/4', value: msg(6) }
+    ])
+  })
+
+  it('encodes a ring-buffer shift of strings as remove + add', () => {
+    const hashes = (start: number) => msgs(start, 100).map((m) => m.hash)
+    assert.deepStrictEqual(assertRoundTrip(hashes(0), hashes(1)), [
+      { op: 'remove', path: '/0' },
+      { op: 'add', path: '/99', value: 'h100' }
+    ])
+    assert.deepStrictEqual(assertRoundTrip(hashes(0), hashes(2)), [
+      { op: 'remove', path: '/1' },
+      { op: 'remove', path: '/0' },
+      { op: 'add', path: '/98', value: 'h100' },
+      { op: 'add', path: '/99', value: 'h101' }
+    ])
+  })
+
+  it('removes a middle element and adds a prepended one without touching the rest', () => {
+    const after = msgs(0, 6)
+    after.splice(3, 1)
+    assert.deepStrictEqual(assertRoundTrip(msgs(0, 6), after), [
+      { op: 'remove', path: '/3' }
+    ])
+    assert.deepStrictEqual(assertRoundTrip(msgs(0, 6), [msg(99), ...msgs(0, 6)]), [
+      { op: 'add', path: '/0', value: msg(99) }
+    ])
+  })
+
+  it('keeps field-level operations for an element changed while the array shifts', () => {
+    // msg 1 is edited in the same event that drops msg 0, so it lands on the
+    // index the `remove` names. It must still be diffed against its own old
+    // version, not removed and re-added.
+    const after = msgs(1, 4)
+    after[0].text = 'edited'
+    after[2].text = 'edited too'
+    assert.deepStrictEqual(assertRoundTrip(msgs(0, 4), after), [
+      { op: 'remove', path: '/0' },
+      { op: 'replace', path: '/0/text', value: 'edited' },
+      { op: 'replace', path: '/2/text', value: 'edited too' },
+      { op: 'add', path: '/3', value: msg(4) }
+    ])
+  })
+
+  it('pairs a changed element with the most similar one in its gap', () => {
+    // Deleting msg 2 rewrites the reply right after it; the reply is paired
+    // with its old version whichever side of the gap it is on.
+    const before = msgs(0, 5)
+    const after = msgs(0, 5)
+    after.splice(2, 1)
+    after[2].text = 'quote removed'
+    assert.deepStrictEqual(assertRoundTrip(before, after), [
+      { op: 'remove', path: '/2' },
+      { op: 'replace', path: '/2/text', value: 'quote removed' }
+    ])
+    const edited = msgs(0, 5)
+    edited[2].text = 'edited'
+    edited.splice(3, 1)
+    assert.deepStrictEqual(assertRoundTrip(before, edited), [
+      { op: 'remove', path: '/3' },
+      { op: 'replace', path: '/2/text', value: 'edited' }
+    ])
+  })
+
+  it('removes and adds an unrelated element that took the slot next to a removed one', () => {
+    // Dropping msg 0 while msg 9 replaces msg 1 in one event: msg 9 shares
+    // half its fields with msg 1 (`from`, `text`), which is not enough.
+    const next = [{ ...msg(9), from: msg(1).from, text: msg(1).text }, msg(2), msg(3)]
+    assert.deepStrictEqual(assertRoundTrip(msgs(0, 4), next), [
+      { op: 'remove', path: '/1' },
+      { op: 'remove', path: '/0' },
+      { op: 'add', path: '/0', value: next[0] }
+    ])
+  })
+
+  it('diffs elements replaced in place field by field', () => {
+    // As many elements on each side: each is diffed with the one in its
+    // place, as index by index, however many of its fields changed.
+    const job = (status: string) => ({ payload: 'x'.repeat(2000), status })
+    assert.deepStrictEqual(assertRoundTrip({ jobs: [job('pending')] }, { jobs: [job('done')] }), [
+      { op: 'replace', path: '/jobs/0/status', value: 'done' }
+    ])
+    assert.deepStrictEqual(assertRoundTrip({ a: [{ v: 1 }] }, { a: [{ v: 2 }] }), [
+      { op: 'replace', path: '/a/0/v', value: 2 }
+    ])
+    assert.deepStrictEqual(assertRoundTrip([{ id: 'm0', text: 'a' }], [{ id: 'm1', text: 'b' }]), [
+      { op: 'replace', path: '/0/id', value: 'm1' },
+      { op: 'replace', path: '/0/text', value: 'b' }
+    ])
+    const edited = { ...msg(1), text: 'edited', updatedDate: 5 }
+    assert.deepStrictEqual(assertRoundTrip([msg(0), msg(1)], [msg(0), edited]), [
+      { op: 'replace', path: '/1/text', value: 'edited' },
+      { op: 'add', path: '/1/updatedDate', value: 5 }
+    ])
+  })
+
+  it('pairs an element whose nested array shifted with its old version', () => {
+    // Next to a removed element, a room is still its old version when its
+    // messages shifted, even though its name changed too.
+    const room = (id: string, name: string, start: number) =>
+      ({ id, name, messages: msgs(start, 20) })
+    assert.deepStrictEqual(
+      assertRoundTrip([room('r0', 'x', 100), room('r1', 'a', 0)], [room('r1', 'b', 1)]),
+      [
+        { op: 'remove', path: '/0' },
+        { op: 'replace', path: '/0/name', value: 'b' },
+        { op: 'remove', path: '/0/messages/0' },
+        { op: 'add', path: '/0/messages/19', value: msg(20) }
+      ]
+    )
+    const hashes = (start: number) => msgs(start, 5).map((m) => m.hash)
+    assert.deepStrictEqual(assertRoundTrip([['x'], hashes(0)], [hashes(1)]), [
+      { op: 'remove', path: '/0' },
+      { op: 'remove', path: '/0/0' },
+      { op: 'add', path: '/0/4', value: 'h5' }
+    ])
+  })
+
+  it('aligns arrays with holes and duplicates', () => {
+    const holey: unknown[] = ['a', 'x', 'y']
+    delete holey[0]
+    assert.deepStrictEqual(assertRoundTrip(holey, ['x', 'y', 'z']), [
+      { op: 'remove', path: '/0' },
+      { op: 'add', path: '/2', value: 'z' }
+    ])
+    const prepended: unknown[] = ['b', 'x']
+    delete prepended[0]
+    assert.deepStrictEqual(assertRoundTrip(['x'], prepended), [
+      { op: 'add', path: '/0', value: null }
+    ])
+    assert.strictEqual(assertRoundTrip([1, 1, 2, 1, 1], [1, 2, 1, 1, 1]).length, 2)
+    const dup = (n: number) => ({ v: n % 2 })
+    const ring = Array.from({ length: 30 }, (_, i) => dup(i))
+    assert.strictEqual(assertRoundTrip(ring, [...ring.slice(1), dup(30)]).length, 2)
+  })
+
+  it('returns [] for equal arrays of distinct objects', () => {
+    assert.deepStrictEqual(defaultDiff({ messages: msgs(0, 20) }, { messages: msgs(0, 20) }), [])
+  })
+
+  it('falls back to positional pairing for inputs too costly to align', () => {
+    // Reversal and a large array cut down to one element exceed the
+    // alignment budget; the patch must stay valid.
+    const big = msgs(0, 300)
+    assertRoundTrip(big, big.slice().reverse())
+    assertRoundTrip(msgs(0, 5000), [msg(2500)])
+    const changed = msgs(0, 300).map((m) => ({ ...m, text: 'changed' }))
+    assert.strictEqual(assertRoundTrip(msgs(0, 300), changed).length, 300)
+    // Pairing a gap by similarity compares every element with every other;
+    // past a budget, the gap pairs by position instead.
+    const run = (i: number) => Array.from({ length: 50 }, (_, k) => i * 50 + k)
+    const edited = (i: number) => [...run(i).slice(0, 49), -1]
+    assert.deepStrictEqual(assertRoundTrip([run(0), run(1)], [edited(1)]), [
+      { op: 'remove', path: '/0' },
+      { op: 'replace', path: '/0/49', value: -1 }
+    ])
+    const runs = Array.from({ length: 16 }, (_, i) => run(i))
+    const shifted = Array.from({ length: 15 }, (_, i) => edited(i + 1))
+    assert.deepStrictEqual(assertRoundTrip(runs, shifted)[0], { op: 'remove', path: '/15' })
+  })
+})
+
 describe('journal: defaultApplyPatch', () => {
   it('round-trips: applying diff(before, after) yields after', () => {
     const fixtures: Array<[unknown, unknown]> = [
@@ -1508,6 +1696,130 @@ describe('journal: synthesizeRedactedChangeOps', () => {
       synthesizeRedactedChangeOps(patch, new Map(), new Map(), {}),
       patch
     )
+  })
+
+  describe('on arrays that shift', () => {
+    const msg = (i: number) => ({ hash: `h${i}`, height: i, text: `secret ${i}` })
+    const ring = (start: number) => Array.from({ length: 6 }, (_, k) => msg(start + k))
+    const textRedaction: JournalRedaction[] = [
+      { path: 'messages.*.text', redact: () => '[R]' }
+    ]
+    const markersOf = (patch: JournalPatch[]) =>
+      patch.filter((p) => p.redacted === true).map((p) => p.path)
+
+    it('emits no marker for messages that only moved', () => {
+      const { patch, redactedBefore, redactedAfter } = runPipeline(
+        { messages: ring(0) }, { messages: ring(1) }, textRedaction
+      )
+      assert.deepStrictEqual(patch, [
+        { op: 'remove', path: '/messages/0' },
+        { op: 'add', path: '/messages/5', value: { ...msg(6), text: '[R]' } }
+      ])
+      assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
+    })
+
+    it('marks a hidden edit of a surviving message at its after index', () => {
+      for (const edited of [1, 3]) {
+        // msg 1 lands on index 0, the very index the `remove` names.
+        const after = ring(1)
+        after[edited - 1].text = 'secret edited'
+        const { patch, redactedBefore, redactedAfter } = runPipeline(
+          { messages: ring(0) }, { messages: after }, textRedaction
+        )
+        assert.deepStrictEqual(markersOf(patch), [`/messages/${edited - 1}/text`])
+        assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
+      }
+    })
+
+    it('maps sites under an escaped key and in a root array', () => {
+      const after = ring(1)
+      after[2].text = 'secret edited'
+      const escaped = runPipeline(
+        { 'm/s~g': ring(0) },
+        { 'm/s~g': after },
+        [{ path: 'm/s~g.*.text', redact: () => '[R]' }]
+      )
+      assert.deepStrictEqual(markersOf(escaped.patch), ['/m~1s~0g/2/text'])
+      const root = runPipeline(ring(0), after, [{ path: '*.text', redact: () => '[R]' }])
+      assert.deepStrictEqual(markersOf(root.patch), ['/2/text'])
+      assertReplayIsIdentity(root.patch, root.redactedBefore, root.redactedAfter)
+    })
+
+    it('marks a hidden edit of the successor of a deleted message', () => {
+      const after = ring(0)
+      after.splice(2, 1)
+      after[2].text = 'secret edited'
+      const { patch, redactedBefore, redactedAfter } = runPipeline(
+        { messages: ring(0) }, { messages: after }, textRedaction
+      )
+      assert.deepStrictEqual(patch.filter((p) => !p.redacted), [
+        { op: 'remove', path: '/messages/2' }
+      ])
+      assert.deepStrictEqual(markersOf(patch), ['/messages/2/text'])
+      assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
+    })
+
+    it('marks a whole-array site only when a hidden part changed', () => {
+      const wholeArray: JournalRedaction[] = [{
+        path: 'messages',
+        redact: (v: unknown) =>
+          (v as Array<{ text: string }>).map((m) => ({ ...m, text: '[R]' }))
+      }]
+      const shifted = runPipeline({ messages: ring(0) }, { messages: ring(1) }, wholeArray)
+      assert.deepStrictEqual(markersOf(shifted.patch), [])
+      const after = ring(1)
+      after[2].text = 'secret edited'
+      const edited = runPipeline({ messages: ring(0) }, { messages: after }, wholeArray)
+      assert.deepStrictEqual(markersOf(edited.patch), ['/messages'])
+      assertReplayIsIdentity(edited.patch, edited.redactedBefore, edited.redactedAfter)
+    })
+
+    it('emits no marker for an unrelated message that took the slot next to a removed one', () => {
+      // msg 0 is dropped and msg 9 replaces msg 1 in the same event.
+      const after = [msg(9), ...ring(0).slice(2)]
+      const { patch, redactedBefore, redactedAfter } = runPipeline(
+        { messages: ring(0) }, { messages: after }, textRedaction
+      )
+      assert.deepStrictEqual(patch, [
+        { op: 'remove', path: '/messages/1' },
+        { op: 'remove', path: '/messages/0' },
+        { op: 'add', path: '/messages/0', value: { ...msg(9), text: '[R]' } }
+      ])
+      assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
+    })
+
+    it('marks a hidden change in a record edited in place', () => {
+      // A record replaced in place is diffed field by field even when half
+      // of its fields changed, so its hidden change is marked.
+      const job = (payload: string, status: string) => ({ payload, status })
+      const { patch, redactedBefore, redactedAfter } = runPipeline(
+        { jobs: [job('secret', 'pending')] },
+        { jobs: [job('secret 2', 'done')] },
+        [{ path: 'jobs.*.payload', redact: () => '[R]' }]
+      )
+      assert.deepStrictEqual(patch, [
+        { op: 'replace', path: '/jobs/0/status', value: 'done' },
+        { op: 'replace', path: '/jobs/0/payload', value: '[R]', redacted: true }
+      ])
+      assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
+    })
+
+    it('treats an array positionally when the patch is not in defaultDiff order', () => {
+      // An `add` before a `remove` in the same array (e.g. from a custom
+      // diff) gives no reliable alignment, so sites compare by pointer, and
+      // the `remove` covers its index as it does for any custom patch.
+      const before = { messages: ring(0) }
+      const after = { messages: ring(1) }
+      const beforeSites: RedactionSiteMap = new Map()
+      const afterSites: RedactionSiteMap = new Map()
+      applyRedactions(before, textRedaction, 'test', beforeSites)
+      const redactedAfter = applyRedactions(after, textRedaction, 'test', afterSites)
+      const patch = synthesizeRedactedChangeOps([
+        { op: 'add', path: '/messages/6', value: { ...msg(6), text: '[R]' } },
+        { op: 'remove', path: '/messages/0' }
+      ], beforeSites, afterSites, redactedAfter)
+      assert.deepStrictEqual(markersOf(patch), [1, 2, 3, 4, 5].map((i) => `/messages/${i}/text`))
+    })
   })
 })
 

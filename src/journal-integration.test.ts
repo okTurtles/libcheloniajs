@@ -544,6 +544,57 @@ describe('journal: integration via SBP selectors', () => {
     )
   })
 
+  it('records a ring-buffer shift as remove + add, marking only hidden edits', async () => {
+    // A chatroom keeps its last N messages: every new message pushes one
+    // and shifts the oldest out. Message text sits behind a constant
+    // redactor, so only a real edit of a surviving message is marked.
+    await sbp('chelonia/configure', {
+      journal: {
+        enabled: true,
+        snapshotInterval: 50,
+        contractIDs: [],
+        redactions: [{ path: 'messages.*.text', redact: () => '[REDACTED]' }]
+      }
+    })
+    const cid = 'cid-ring-buffer'
+    ensureContractMeta(cid)
+    const msg = (i: number) => ({ hash: `m${i}`, height: i, text: `secret ${i}` })
+    const ring = (start: number) => Array.from({ length: 4 }, (_, k) => msg(start + k))
+    const state = (messages: unknown[]) =>
+      ({ _vm: { authorizedKeys: {} }, messages } as unknown as ChelContractState)
+    const states = [state(ring(0)), state(ring(1)), state(ring(2))]
+    const edited = ring(3)
+    edited[0].text = 'secret edited'
+    states.push(state(edited))
+    record(cid, 'h0', 0, undefined, states[0])
+    for (let i = 1; i < states.length; i++) {
+      record(cid, `h${i}`, i, states[i - 1], states[i])
+    }
+    const patches = getEntries(cid)!
+      .filter((e): e is Extract<JournalEntry, { kind: 'patch' }> => e.kind === 'patch')
+      .map((e) => e.patch)
+    const redacted = (i: number) => ({ ...msg(i), text: '[REDACTED]' })
+    assert.deepStrictEqual(patches, [
+      [
+        { op: 'remove', path: '/messages/0' },
+        { op: 'add', path: '/messages/3', value: redacted(4) }
+      ],
+      [
+        { op: 'remove', path: '/messages/0' },
+        { op: 'add', path: '/messages/3', value: redacted(5) }
+      ],
+      [
+        { op: 'remove', path: '/messages/0' },
+        { op: 'add', path: '/messages/3', value: redacted(6) },
+        { op: 'replace', path: '/messages/0/text', value: '[REDACTED]', redacted: true }
+      ]
+    ])
+    assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), {
+      _vm: { authorizedKeys: {} },
+      messages: [3, 4, 5, 6].map(redacted)
+    })
+  })
+
   it('does not duplicate markers when the redacted projection itself changes', async () => {
     // `shortHashRedactor`-style redactors produce a different projection
     // per value, so the diff already carries the change. Adding a marker

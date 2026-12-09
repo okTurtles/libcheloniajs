@@ -172,6 +172,35 @@ wraps `SPMessage.description()` in a `try`/`catch` and falls back to
 represented as `{ op: 'replace', path: '', value: null }` because
 RFC-6902 doesn't define root-remove.
 
+Arrays are aligned by element, not compared index by index. Elements
+equal on both sides are matched in order. Between two matches, elements
+replaced in place (as many on each side) are diffed field by field with
+the ones whose place they took, as with index-by-index diffing. Where
+elements were also removed or inserted, a changed element is paired with
+its old version and diffed field by field when the two are alike, and
+the other elements are removed or added. Two objects are alike when more
+than half of their keys hold equal values, or alike ones; two arrays
+when at least half of their elements match in order; any other two
+values (e.g. two strings, or an object and a number) are always paired.
+A ring buffer that drops its oldest entry and appends a new one thus
+records one `remove` and one `add`, and deleting or prepending an
+element records a single operation. An element that only shifted because
+others were removed or inserted is tracked, unless many elements
+(roughly a dozen or more) were removed or inserted at once, in which
+case the array is paired by position (see below). An element that moved
+past others (e.g. `a` when `[a, b, c]` becomes `[b, c, a]`), or that
+changed in half or more of its fields next to a removed or inserted
+element, is removed and added again. Within each array, every `remove`
+comes first, in descending order of its index in the before-array,
+followed by the `add`s and nested operations in ascending order of their
+index in the after-array, so every index is valid when the patch is
+applied in order. Alignments that would be very costly fall back to
+pairing elements by position, as index-by-index diffing does: e.g. a
+reversed array, one where every element changed, a ring buffer that
+dropped and appended roughly a dozen or more entries at once (more in
+long arrays: 11 in a ring of 20, 46 in one of 1000), or many large
+elements removed and inserted at once.
+
 `replace` operations may additionally carry `redacted: true` — see
 [Changes behind a constant redactor](#changes-behind-a-constant-redactor).
 RFC-6902 §4 requires appliers to ignore members it doesn't define, so
@@ -342,17 +371,19 @@ trace of the originals.
 
 #### `hasHiddenChange(before, after)`
 
-Takes two `RedactionSite`s for the *same* pointer (one from the
-before-projection's site map, one from the after-projection's) and
-returns `true` when some path of the diff between the two `original`s
-is not exactly reproduced by the diff between the two `replacement`s —
-the leaf case being "the underlying value changed while its redacted
-projection did not". Two consequences worth knowing: a change to a
-*visible sibling* alongside a hidden one still returns `true` (both
-diffs are non-empty but do not coincide), and a projection that changed
-wholesale at its root returns `false`. Note `synthesizeRedactedChangeOps`
-additionally suppresses markers the outer diff already covers, so
-`hasHiddenChange(...) === true` alone does not guarantee a marker.
+Takes two `RedactionSite`s for the *same* location (one from the
+before-projection's site map, one from the after-projection's; for an
+array element, the sites of the same element, even if it shifted to
+another index) and returns `true` when some path of the diff between
+the two `original`s is not exactly reproduced by the diff between the
+two `replacement`s — the leaf case being "the underlying value changed
+while its redacted projection did not". Two consequences worth knowing:
+a change to a *visible sibling* alongside a hidden one still returns
+`true` (both diffs are non-empty but do not coincide), and a projection
+that changed wholesale at its root returns `false`. Note
+`synthesizeRedactedChangeOps` additionally suppresses markers the outer
+diff already covers, so `hasHiddenChange(...) === true` alone does not
+guarantee a marker.
 
 #### `synthesizeRedactedChangeOps(patch, beforeSites, afterSites, redactedAfter)`
 
@@ -362,6 +393,14 @@ that the diff did not already cover (`redactedAfter` is the redacted
 after-projection, used to read the value each marker writes back over
 itself). This is what produces the markers described in [Changes behind
 a constant redactor](#changes-behind-a-constant-redactor).
+
+The array `remove` / `add` operations of `patch` tell where each
+surviving element came from, so every after-site is compared with the
+before-site of the same element; an element the patch removed and added
+again counts as new. This relies on the operation order
+`defaultDiff` emits (described under `chelonia/journal/get`); an array
+whose `add` / `remove` operations follow another order is compared
+index by index.
 
 ### Changes behind a constant redactor
 
@@ -390,8 +429,9 @@ at that location, so replaying it is a no-op and
 
 Each event gets its own marker — three consecutive writes produce three
 patch entries with one marker each, and an event that leaves the value
-alone produces none. The journal does not grow beyond its normal
-cadence.
+alone produces none, even when it shifts the value to another array
+index (unless the diff pairs that array by position; see below). The
+journal does not grow beyond its normal cadence.
 
 Details worth knowing:
 
@@ -427,9 +467,23 @@ Details worth knowing:
   processing failure (`error`), a journal diff failure (`diffError`), and
   a journal redaction failure (`redactionError`). The last two are
   described under [Journal-side failures](#journal-side-failures).
-- Arrays are diffed by index, so removing an element shifts its
-  successors and a redacted element that merely moved can surface as a
-  marker.
+- An array element that only shifted (because one before it was removed
+  or inserted) is tracked: it gets no marker, and a hidden change to it
+  is marked at its new index. When many elements (roughly a dozen or
+  more) were removed or inserted at once, the diff pairs the array by
+  position instead (see `chelonia/journal/get`), so each element is
+  compared with whichever one held its index before, and a hidden
+  difference between the two is marked. An element that the diff removes
+  and adds again (one that moved past others, or changed in half or more
+  of its fields next to a removed or inserted element; see
+  `chelonia/journal/get`) counts as new, so a hidden change to it shows
+  only as that `add`, without a marker. An element replaced in place
+  (e.g. the last message deleted and a new one appended in the same
+  event) is diffed with the one it replaced, so a hidden difference
+  between the two is marked. A redactor that makes distinct elements
+  identical (e.g. `messages.*` mapped to a constant) hides the move
+  itself: the projections cannot show the shift, so each index whose
+  underlying element changed gets a marker.
 - Set `markRedactedChanges: false` to opt out and get the minimal diff
   instead. You normally don't need to: the default is derived from the
   active patch pipeline (see below), so installing a custom `diff` /
@@ -695,7 +749,11 @@ defaults to `true` only while both `diff` and `applyPatch` are the
 built-ins: as soon as you install a custom pair the default flips to
 `false`, so no foreign pointer ops are appended to your patch format.
 Pass `markRedactedChanges: true` explicitly if your custom format also
-speaks RFC-6901 pointers and you want the markers back.
+speaks RFC-6901 pointers and you want the markers back. Markers then
+assume the order of array `add` / `remove` operations that
+`defaultDiff` emits (see `synthesizeRedactedChangeOps`); arrays whose
+`add` / `remove` operations follow another order are compared index by
+index.
 
 To revert to the built-ins after a swap, pass them explicitly:
 
