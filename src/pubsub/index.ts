@@ -16,6 +16,7 @@ export const NOTIFICATION_TYPE = Object.freeze({
   PING: 'ping',
   PONG: 'pong',
   PUB: 'pub',
+  SERVER_MESSAGE: 'server_message',
   SUB: 'sub',
   UNSUB: 'unsub',
   VERSION_INFO: 'version_info'
@@ -39,6 +40,14 @@ export const PUSH_SERVER_ACTION_TYPE = Object.freeze({
   STORE_SUBSCRIPTION: 'store-subscription',
   DELETE_SUBSCRIPTION: 'delete-subscription',
   SEND_PUSH_NOTIFICATION: 'send-push-notification'
+})
+
+// The codes of the server's own messages to a user (SERVER_MESSAGE). Apps show
+// them in the user's language. See docs/server-messages.md.
+export const SERVER_MESSAGE_CODE = Object.freeze({
+  // "You are running out of credits and if you do not refill soon, your data
+  // is at risk of deletion."
+  RUNNING_OUT_OF_CREDITS: 1000
 })
 
 export type NotificationTypeEnum = (typeof NOTIFICATION_TYPE)[keyof typeof NOTIFICATION_TYPE];
@@ -110,6 +119,10 @@ export type Options = {
   // whole budget is about 10 to 15 * opRetryInterval with the default
   // maxOpRetries.
   opRetryInterval: number;
+  // The `authorization` to send with a SUB to `channelID`, if any. Called each
+  // time one is sent, since the server only accepts a recent one. Chelonia
+  // uses it for the user's identity contract (`chelonia/pubsub/setIdentity`).
+  subAuthorization?: (channelID: string) => string | undefined;
   manual?: boolean;
   // eslint-disable-next-line no-use-before-define
   handlers?: Partial<ClientEventHandlers>;
@@ -121,6 +134,10 @@ export type Message = {
   [key: string]: JSONType;
   type: string;
 };
+
+// What a SERVER_MESSAGE carries: one of SERVER_MESSAGE_CODE, or a text the
+// server's admin wrote, in the admin's language
+export type ServerMessage = { code: number } | { text: string };
 
 export type PubSubClient = {
   connectionTimeoutID: TimeoutID | undefined;
@@ -160,6 +177,7 @@ export type PubSubClient = {
   pub(this: PubSubClient, channelID: string, data: JSONType): void;
   scheduleConnectionAttempt(this: PubSubClient): void;
   sub(this: PubSubClient, channelID: string): void;
+  resub(this: PubSubClient, channelID: string): void;
   unsub(this: PubSubClient, channelID: string): void;
   getNextRandomDelay(this: PubSubClient): number;
   setKvFilter(this: PubSubClient, channelID: string, kvFilter?: string[]): void;
@@ -186,6 +204,7 @@ type MessageHandlers = {
   ): void;
   [NOTIFICATION_TYPE.PING](this: PubSubClient, msg: { data: JSONType }): void;
   [NOTIFICATION_TYPE.PUB](this: PubSubClient, msg: { channelID: string; data: JSONType }): void;
+  [NOTIFICATION_TYPE.SERVER_MESSAGE](this: PubSubClient, msg: { data: JSONType }): void;
   [NOTIFICATION_TYPE.KV](
     this: PubSubClient,
     msg: { channelID: string; key: string; data: JSONType; cid?: string },
@@ -269,6 +288,9 @@ export const PUBSUB_STATE_CHANGED = 'pubsub-state-changed'
 // request. The subscription is no longer pending; Chelonia requests it again
 // the next time it reconciles its subscriptions.
 export const PUBSUB_SUBSCRIPTION_FAILED = 'pubsub-subscription-failed'
+// Emitted as `(client, message)` for each ServerMessage the server sends, for
+// apps to show it. See docs/server-messages.md.
+export const PUBSUB_SERVER_MESSAGE = 'pubsub-server-message'
 
 // ====== Helpers ====== //
 
@@ -367,6 +389,18 @@ const isKvFilterFresh = (
 const pubPayloadFactory = (client: PubSubClient, channelID: string) => () => {
   const kvFilter = client.kvFilter.get(channelID)
   return kvFilter ? { kvFilter, channelID } : { channelID } as JSONObject
+}
+
+// A SUB also carries the authorization from `options.subAuthorization`, if any
+const subPayloadFactory = (client: PubSubClient, channelID: string) => () => {
+  const payload = pubPayloadFactory(client, channelID)()
+  try {
+    const authorization = client.options.subAuthorization?.(channelID)
+    if (authorization) payload.authorization = authorization
+  } catch (e) {
+    console.warn(`[pubsub] Subscribing to ${channelID} without an authorization:`, e)
+  }
+  return payload
 }
 
 // Close code for sockets that we stopped trusting
@@ -644,6 +678,14 @@ export function createRequest (type: RequestTypeEnum, data: JSONObject): string 
   return JSON.stringify(Object.assign({ type }, data))
 }
 
+// Whether `data` is a ServerMessage, e.g. the `data` of one that came over web
+// push
+export function isServerMessage (data: unknown): data is ServerMessage {
+  if (typeof data !== 'object' || data === null) return false
+  const { code, text } = data as { code?: unknown; text?: unknown }
+  return Number.isInteger(code) || typeof text === 'string'
+}
+
 // These handlers receive the PubSubClient instance through the `this` binding.
 const defaultClientEventHandlers: ClientEventHandlers = {
   // Emitted when the connection is closed.
@@ -833,7 +875,7 @@ const defaultClientEventHandlers: ClientEventHandlers = {
     startWallClockWatchdog(client)
     // Send any pending subscription request.
     for (const [channelID] of client.pendingOperations.get(REQUEST_TYPE.SUB) || []) {
-      runWithRetry(client, channelID, REQUEST_TYPE.SUB, pubPayloadFactory(client, channelID))
+      runWithRetry(client, channelID, REQUEST_TYPE.SUB, subPayloadFactory(client, channelID))
     }
     // E.g. replaced over an UNSUB, which the close settled
     noteAnsweredRequests(client)
@@ -888,6 +930,14 @@ const defaultMessageHandlers: MessageHandlers = {
   [NOTIFICATION_TYPE.PUB] ({ channelID, data }) {
     console.log(`[pubsub] Received data from channel ${channelID}:`, data)
     // No need to reply.
+  },
+
+  [NOTIFICATION_TYPE.SERVER_MESSAGE] ({ data }) {
+    if (!isServerMessage(data)) {
+      console.warn('[pubsub] Ignoring a malformed server message:', data)
+      return
+    }
+    sbp('okTurtles.events/emit', PUBSUB_SERVER_MESSAGE, this, data)
   },
 
   [NOTIFICATION_TYPE.KV] ({ channelID, key, data }) {
@@ -1076,6 +1126,7 @@ const publicMethods: {
   pub(this: PubSubClient, channelID: string, data: JSONType): void;
   scheduleConnectionAttempt(this: PubSubClient): void;
   sub(this: PubSubClient, channelID: string): void;
+  resub(this: PubSubClient, channelID: string): void;
   setKvFilter(this: PubSubClient, channelID: string, kvFilter?: string[]): void;
   unsub(this: PubSubClient, channelID: string): void;
   getNextRandomDelay(this: PubSubClient): number;
@@ -1281,7 +1332,28 @@ const publicMethods: {
       !client.pendingOperations.tHas(REQUEST_TYPE.SUB, channelID) &&
       !client.subscriptionSet.has(channelID)
     ) {
-      runWithRetry(client, channelID, REQUEST_TYPE.SUB, pubPayloadFactory(client, channelID))
+      runWithRetry(client, channelID, REQUEST_TYPE.SUB, subPayloadFactory(client, channelID))
+    }
+  },
+
+  /**
+   * Sends the SUB for a channel that is subscribed or being subscribed to once
+   * more, so that the server gets an authorization (`subAuthorization`) that
+   * wasn't there before. It isn't retried: if the connection is lost, the SUB
+   * on the next one has the authorization anyway.
+   */
+  resub (channelID: string) {
+    const client = this
+
+    if (
+      client.socket?.readyState === WebSocket.OPEN &&
+      !client.pendingOperations.tHas(REQUEST_TYPE.UNSUB, channelID) &&
+      (
+        client.subscriptionSet.has(channelID) ||
+        client.pendingOperations.tHas(REQUEST_TYPE.SUB, channelID)
+      )
+    ) {
+      client.socket.send(createRequest(REQUEST_TYPE.SUB, subPayloadFactory(client, channelID)()))
     }
   },
 

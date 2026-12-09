@@ -507,6 +507,8 @@ export type CheloniaContext = {
   subscriptionSet: Set<string>;
   pending: { contractID: string }[];
   pubsub: import('./pubsub/index.js').PubSubClient;
+  // The user's identity contract, set by `chelonia/pubsub/setIdentity`
+  identityContractID?: string;
   contractsModifiedListener: (
     contracts: string[],
     { added, removed }: { added: string[]; removed: string[] },

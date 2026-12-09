@@ -386,6 +386,11 @@ export function createFakePubsubServer () {
         deliver(conn, { type: NOTIFICATION_TYPE.PING, data: Date.now() })
       }
     },
+    // Sends `message` to every working connection, like the server's own
+    // messages (SERVER_MESSAGE)
+    broadcast (message: object) {
+      for (const conn of server.openConnections) deliver(conn, message)
+    },
     // Sends `message` to every working connection subscribed to `channelID`
     notify (channelID: string, message: object) {
       for (const conn of subscribersOf(channelID)) deliver(conn, message)
@@ -400,6 +405,14 @@ export function createFakePubsubServer () {
         (type === undefined || msg.type === type) &&
         (channelID === undefined || msg.channelID === channelID)
       )
+    },
+    // The `authorization` of each SUB to `channelID`, from the frame at index
+    // `from` on (take `server.frames.length` before a step). An index, not a
+    // time: a frame sent in the same millisecond would count too.
+    subAuthorizations (channelID: string, from = 0): unknown[] {
+      return frames.slice(from)
+        .filter(({ msg }) => msg.type === REQUEST_TYPE.SUB && msg.channelID === channelID)
+        .map(({ msg }) => msg.authorization)
     }
   }
   return server
