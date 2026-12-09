@@ -137,7 +137,7 @@ src/
 │   ├── index.test.ts     # Tests for reconnection delay
 │   ├── recovery.test.ts  # Unanswered requests, retry budget, diagnostic logs
 │   ├── dead-socket.test.ts # Dead sockets, sleep/wake, offline/online, connection state
-│   └── server-messages.test.ts # SERVER_MESSAGE handling, SUB authorization, resub()
+│   └── server-messages.test.ts # SERVER_MESSAGE and VERSION_INFO handling, SUB authorization, resub()
 └── local-selectors/
     └── index.ts          # External state sync (e.g., Chelonia in service worker → Vuex in tab)
 ```
