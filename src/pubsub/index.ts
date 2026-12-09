@@ -910,6 +910,11 @@ const defaultClientEventHandlers: ClientEventHandlers = {
   }
 }
 
+// For notifications the client itself has no use for
+const ignoreNotification = (msg: { type: string; data: JSONType }): void => {
+  console.debug(`[pubsub] Ignoring ${msg.type} message:`, msg.data)
+}
+
 // These handlers receive the PubSubClient instance through the `this` binding.
 const defaultMessageHandlers: MessageHandlers = {
   [NOTIFICATION_TYPE.ENTRY] (msg) {
@@ -946,19 +951,13 @@ const defaultMessageHandlers: MessageHandlers = {
     // No need to reply.
   },
 
-  [NOTIFICATION_TYPE.SUB] (msg) {
-    console.debug(`[pubsub] Ignoring ${msg.type} message:`, msg.data)
-  },
+  [NOTIFICATION_TYPE.SUB]: ignoreNotification,
 
-  [NOTIFICATION_TYPE.UNSUB] (msg) {
-    console.debug(`[pubsub] Ignoring ${msg.type} message:`, msg.data)
-  },
+  [NOTIFICATION_TYPE.UNSUB]: ignoreNotification,
 
   // The app and contract versions, which the server sends on each connection.
   // Apps that use them pass their own handler.
-  [NOTIFICATION_TYPE.VERSION_INFO] (msg) {
-    console.debug(`[pubsub] Ignoring ${msg.type} message:`, msg.data)
-  },
+  [NOTIFICATION_TYPE.VERSION_INFO]: ignoreNotification,
 
   [RESPONSE_TYPE.ERROR] ({ data }) {
     const { type, channelID, reason } = data
