@@ -1,7 +1,8 @@
-// The server's own messages to a user (SERVER_MESSAGE), and the authorization
-// a SUB can carry so that the server knows which contract is the user's
-// identity (`subAuthorization`, `resub()`), against the in-process fake server
-// from `./test-harness.ts`.
+// The server's own messages to a user (SERVER_MESSAGE), the authorization a
+// SUB can carry so that the server knows which contract is the user's identity
+// (`subAuthorization`, `resub()`), and the versions the server sends on each
+// connection (VERSION_INFO), against the in-process fake server from
+// `./test-harness.ts`.
 import sbp from '@sbp/sbp'
 import * as assert from 'node:assert/strict'
 import { after, afterEach, before, describe, it } from 'node:test'
@@ -214,5 +215,52 @@ describe('resub()', () => {
     assert.ok(await waitFor(isOpen(client)))
     assert.ok(await waitFor(subscribed(client, ['identity'])))
     assert.deepEqual(server.subAuthorizations('identity', since), ['auth-1'])
+  })
+})
+
+describe('version_info', () => {
+  // What chel sends on each new connection, from its chelonia.json
+  const versions = { appVersion: '1.0.0', contractsVersion: { 'test/contract': '2.0.0' } }
+  const versionInfo = (data: unknown) => ({ type: NOTIFICATION_TYPE.VERSION_INFO, data })
+
+  it('is ignored by default, with only a debug log', async () => {
+    const { client } = setup()
+    assert.ok(await waitFor(isOpen(client)))
+    const socket = client.socket
+    const logged = logs.fromNow()
+    server.broadcast(versionInfo(versions))
+    // Without a chelonia.json
+    server.broadcast(versionInfo({ appVersion: null, contractsVersion: null }))
+    assert.ok(await waitFor(() => logged.grep(/Ignoring version_info message/).length === 2))
+    const levels = logged.grep(/Ignoring version_info message/).map(({ level }) => level)
+    assert.deepEqual(levels, ['debug', 'debug'])
+    assert.deepEqual(logged.grep(/Event: error/), [])
+    assert.deepEqual(errors, [])
+    assert.equal(client.socket, socket)
+    assert.equal(socket?.readyState, WebSocket.OPEN)
+  })
+
+  it('goes to the app\'s own handler instead, if it has one', async () => {
+    const received: unknown[] = []
+    const { client } = setup({
+      messageHandlers: {
+        [NOTIFICATION_TYPE.VERSION_INFO] (msg) { received.push(msg.data) }
+      }
+    })
+    assert.ok(await waitFor(isOpen(client)))
+    const logged = logs.fromNow()
+    server.broadcast(versionInfo(versions))
+    assert.ok(await waitFor(() => received.length === 1))
+    assert.deepEqual(received, [versions])
+    assert.deepEqual(logged.grep(/Ignoring version_info message/), [])
+    assert.deepEqual(errors, [])
+  })
+
+  it('other types without a handler are still errors', async () => {
+    const { client } = setup()
+    assert.ok(await waitFor(isOpen(client)))
+    server.broadcast({ type: 'not_a_type', data: {} })
+    assert.ok(await waitFor(() => errors.length === 1))
+    assert.deepEqual(errors, ['Unhandled message type: not_a_type'])
   })
 })

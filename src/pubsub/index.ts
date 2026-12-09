@@ -217,6 +217,7 @@ type MessageHandlers = {
     this: PubSubClient,
     msg: { channelID: string; type: string; data: JSONType },
   ): void;
+  [NOTIFICATION_TYPE.VERSION_INFO](this: PubSubClient, msg: { type: string; data: JSONType }): void;
   [RESPONSE_TYPE.ERROR](
     this: PubSubClient,
     msg: {
@@ -950,6 +951,12 @@ const defaultMessageHandlers: MessageHandlers = {
   },
 
   [NOTIFICATION_TYPE.UNSUB] (msg) {
+    console.debug(`[pubsub] Ignoring ${msg.type} message:`, msg.data)
+  },
+
+  // The app and contract versions, which the server sends on each connection.
+  // Apps that use them pass their own handler.
+  [NOTIFICATION_TYPE.VERSION_INFO] (msg) {
     console.debug(`[pubsub] Ignoring ${msg.type} message:`, msg.data)
   },
 
