@@ -1288,17 +1288,25 @@ function walkAndRedact (
   }
 }
 
-// A convenience redactor that maps a value to the first 8 characters of
+// A convenience redactor that maps a value to the last 8 characters of
 // a blake2b-256 hash of its JSON serialization (base58btc-encoded, as
 // produced by `blake32Hash` — not hex). Distinct inputs produce distinct
-// outputs with high probability while never revealing the value.
+// outputs with high probability, so a change to the value stays visible.
 //
-// Caveat: this is NOT suitable for adversarial inputs. Low-entropy values
-// (booleans, small integers, short enum strings) are trivially reversible
-// by precomputation — anyone with the journal and the contract schema can
-// recover the original. Use only for values with sufficient entropy, or
-// substitute a constant sentinel (e.g. `'[REDACTED]'`) for low-entropy
-// fields.
+// The last characters, not the first: `blake32Hash` encodes the multihash,
+// whose first bytes (the hash's code and length) are the same for every
+// input, so its first 7 characters are always `z2Drjgb` and the first 8
+// took only about 18 values. The last 8 come from the digest alone and
+// take 58^8 (about 1.3e14).
+//
+// Caveat: this is NOT suitable for adversarial inputs. The hash is unkeyed
+// and 58^8 values single out one input among trillions, so anyone with the
+// journal can confirm a guess with one hash: low-entropy values (booleans,
+// small integers, short enum strings) by precomputation, and values from a
+// list (emails, phone numbers, names, dates, contract IDs) by hashing the
+// list. Equal values also give equal outputs in every journal. Use only for
+// values nobody can guess, or substitute a constant sentinel (e.g.
+// `'[REDACTED]'`).
 export function shortHashRedactor (value: unknown): string {
   let serialized: string
   try {
@@ -1307,7 +1315,7 @@ export function shortHashRedactor (value: unknown): string {
     // Cyclic or otherwise unserializable — fall back to a tag of the type.
     serialized = `[unserializable:${typeof value}]`
   }
-  return blake32Hash(serialized).slice(0, 8)
+  return blake32Hash(serialized).slice(-8)
 }
 
 // ---------------------------------------------------------------------------

@@ -1,6 +1,7 @@
 import * as assert from 'node:assert'
 import { describe, it } from 'node:test'
 import { cloneValue, deepEqualJSONType } from 'turtledash'
+import { blake32Hash } from './functions.js'
 import {
   DEFAULT_SNAPSHOT_INTERVAL,
   REDACTION_ERROR_SENTINEL,
@@ -2418,6 +2419,31 @@ describe('journal: shortHashRedactor', () => {
   it('produces different outputs for different inputs', () => {
     assert.notStrictEqual(shortHashRedactor('hello'), shortHashRedactor('world'))
     assert.notStrictEqual(shortHashRedactor({ a: 1 }), shortHashRedactor({ a: 2 }))
+  })
+
+  it('takes its characters from the digest, not from the fixed multihash prefix', () => {
+    // Its first 8 characters used to come from the start of the multihash,
+    // which is the same for every input: 2000 inputs gave 18 outputs.
+    const inputs = Array.from({ length: 2000 }, (_, i) => `user${i}@example.com`)
+    const outputs = inputs.map((v) => shortHashRedactor(v))
+    assert.strictEqual(new Set(outputs).size, inputs.length)
+    for (const out of outputs) assert.match(out, /^[1-9A-HJ-NP-Za-km-z]{8}$/)
+    // A character of the prefix takes at most 18 symbols, so a slice that
+    // still overlaps it fails here even when its outputs stay distinct.
+    for (let p = 0; p < 8; p++) {
+      assert.strictEqual(new Set(outputs.map((o) => o[p])).size, 58, `position ${p}`)
+    }
+    assert.notStrictEqual(shortHashRedactor('SECRET-1'), shortHashRedactor(null))
+  })
+
+  it('returns the end of the hash of the JSON serialization', () => {
+    // Pinned because journals keep these values: a different output (another
+    // slice, salt or hash) would mix with the recorded ones. Such outputs can
+    // pass the checks above, so only these known answers catch them.
+    assert.strictEqual(shortHashRedactor('hello'), blake32Hash('"hello"').slice(-8))
+    assert.strictEqual(shortHashRedactor('hello'), 'LvCmUJvq')
+    assert.strictEqual(shortHashRedactor(null), 'eAfThPLi')
+    assert.strictEqual(shortHashRedactor({ a: 1 }), 'DoP2nd6Z')
   })
 
   it('handles `undefined` without throwing', () => {

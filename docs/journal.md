@@ -294,6 +294,8 @@ You'll typically want to call this:
 - When `chelonia/journal/reconstruct` reports corruption.
 - On logout, before the next user signs in (or use `chelonia/reset`
   which clears state more broadly).
+- Once after upgrading from v2.2.0 or earlier, if `redactions` use
+  `shortHashRedactor` (see [Built-in redactors](#built-in-redactors)).
 
 ---
 
@@ -378,14 +380,36 @@ projection hit the same problem.
 
 ### Built-in redactors
 
-- **`shortHashRedactor(value)`** — returns the first 8 characters of
-  the base58btc blake2b-256 hash of `JSON.stringify(value)`. Good for
-  high-entropy values (emails, UUIDs, contract IDs). **Trivially
-  reversible for low-entropy values** (booleans, small ints, short
-  enums) — anyone with the journal and the contract schema can
-  precompute the mapping.
+- **`shortHashRedactor(value)`** — returns the last 8 characters of
+  the base58btc encoding of the blake2b-256 multihash (the digest
+  after a 4-byte prefix) of `JSON.stringify(value)`, so a change to
+  the value shows in the journal. The hash is unkeyed and 8
+  characters (about 47 bits) single out one value among trillions:
+  it hides only values nobody can guess. **Anyone with the journal
+  can confirm a guess** by hashing it. Low-entropy values (booleans,
+  small ints, short enums) fall to precomputation, and values from a
+  list or a small space to hashing the list: emails of known people
+  or from a leak, phone numbers, names, dates, numeric IDs, and
+  contract IDs, which `state.contracts` lists next to the journal.
+  Equal values also give equal outputs in every journal, which links
+  them across contracts and devices. Use it for values that are both
+  random and secret, such as tokens.
+- Up to v2.2.0 it returned the *first* 8 characters, which encode
+  the hash's fixed multihash prefix (`z2Drjgb` plus one character),
+  so it took only about 18 values: different values often shared an
+  output, and about one change in 18 to a hashed value showed only
+  as a marker. Journals recorded with it keep those values in their
+  snapshots and patches. After upgrading, a value that an event
+  changes or adds gets a new hash while the others keep their old
+  one, so the reconstructed state mixes old and new hashes until the
+  next snapshot (at most `snapshotInterval` events later), and
+  `chelonia/journal/get` returns old hashes until the window is
+  trimmed (within `2 * snapshotInterval` events). To avoid both, clear
+  these journals once with
+  [`chelonia/journal/clear`](#cheloniajournalclearcontractid-number)
+  after upgrading, which also drops their history.
 
-For low-entropy fields, use a constant sentinel:
+For values someone could guess, use a constant sentinel:
 
 ```js
 { path: 'profiles.*.role', redact: () => '[REDACTED]' }
