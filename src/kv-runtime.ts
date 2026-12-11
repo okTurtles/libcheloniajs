@@ -15,11 +15,15 @@ const startKvSession = (ctx: CheloniaContext): void => {
   ctx.kvPendingWrites = new Map()
   ctx.kvPendingLoads = new Map()
   ctx.kvOnUpdateActive = new Map()
+  ctx.kvHeightListeners = new Map()
+  ctx.kvRecoveries = new Map()
 }
 
 export const initKvRuntime = (ctx: CheloniaContext): void => {
   ctx.kvSlots = new Map()
   ctx.defContractKvByManifest = new Map()
+  // A reset still draining counts until its `finally`
+  ctx.kvResetsInProgress ??= 0
   startKvSession(ctx)
 }
 

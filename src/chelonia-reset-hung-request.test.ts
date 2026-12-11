@@ -15,7 +15,8 @@ import {
   retainedContract, sleep, staleContract, waitFor
 } from './pubsub/test-harness.js'
 import type { RelayRequest, TestContract } from './pubsub/test-harness.js'
-import type { ChelRootState } from './types.js'
+import { within } from './test-utils.js'
+import type { ChelRootState, KvHeightRecoveryAttempt } from './types.js'
 
 const SLOT = 'hung'
 const server = createFakePubsubServer()
@@ -100,7 +101,8 @@ describe('chelonia/reset with a request that never settles', () => {
         assert.ok(await waitFor(() => resetDone, { timeout: 3000 }), 'the reset is still waiting')
         // (Node.js may fire a timer up to 1 ms early)
         assert.ok(took >= 199, `the reset aborted after ${took} ms, before resetDrainTimeout`)
-        assert.equal(await work, 'AbortError', 'the work did not reject with an AbortError')
+        assert.equal(await within(work, 'the aborted work'), 'AbortError',
+          'the work did not reject with an AbortError')
         const state = sbp('chelonia/private/state') as ChelRootState
         assert.deepEqual(Object.keys(state.contracts), [], 'contracts left after the reset')
         // Nothing retries the aborted work after the reset (which restarts
@@ -112,15 +114,14 @@ describe('chelonia/reset with a request that never settles', () => {
       } finally {
         answer(new Response('', { status: 500 }))
         relay.onRequest = undefined
-        await reset
+        await within(reset, 'the reset')
       }
     })
   }
 
-  // A raw `kv/set` runs outside the queues, but after a 409 it waits for the
-  // sync of the contract, which hangs here
-  it('ends a raw kv/set that waits for the sync after a 409, without retrying or subscribing again', async (t) => {
-    t.mock.method(Math, 'random', () => 0) // No back-off
+  // A raw `kv/set` runs outside the queues, but after a 409 its height
+  // recovery waits for the sync of the contract, which hangs here
+  it('ends a raw kv/set whose recovery waits for the sync after a 409, without retrying or subscribing again', async () => {
     const { contract } = await staleContract(relay, pubsub)
     const { contractID } = contract
     let answer!: (response: Response) => void
@@ -132,28 +133,36 @@ describe('chelonia/reset with a request that never settles', () => {
       return hung
     }
     const data = { n: 1 }
-    let conflicts = 0
-    const work = sbp('chelonia/kv/set', contractID, 'raw', data, {
-      signingKeyId: contract.CSKid,
-      onconflict: async ({ etag }: { etag?: string | null }) => {
-        conflicts++
-        return [data, etag ?? undefined]
+    let attempts = 0
+    const posts = () => relay.requests.filter(
+      ({ method, path }) => method === 'POST' && path.startsWith(`/kv/${contractID}/`)).length
+    const work = sbp('chelonia/kv/withHeightRecovery', contractID,
+      ({ heightWaitMs }: KvHeightRecoveryAttempt) => {
+        attempts++
+        return sbp('chelonia/kv/set', contractID, 'raw', data, {
+          signingKeyId: contract.CSKid,
+          heightWaitMs
+        })
       }
-    }).then(() => 'no error', (e: unknown) => (e as Error)?.name)
+    ).then(() => 'no error', (e: unknown) => (e as Error)?.name)
     assert.ok(await waitFor(() => syncing), 'did not sync')
     const logged = logs.fromNow()
     const reset = sbp('chelonia/reset')
     try {
-      assert.equal(await work, 'AbortError', 'the write did not reject with an AbortError')
-      assert.equal(conflicts, 0, 'tried to write again')
+      assert.equal(await within(work, 'the aborted write'), 'AbortError',
+        'the write did not reject with an AbortError')
     } finally {
       answer(new Response('', { status: 500 }))
       relay.onRequest = undefined
-      await reset
+      await within(reset, 'the reset')
     }
-    // Neither "retrying anyway" after the failed sync, nor a pubsub reconcile
-    // for a contract that the reset drops
-    const lines = logged.grep(/\[kv\/set\]|pubsub reconcile/).map(({ text }) => text)
+    // Neither a retry (also one that the abort stops before it posts, or one
+    // after the reset) nor a pubsub reconcile for a contract that the reset
+    // drops
+    await sleep(300)
+    assert.equal(attempts, 1, 'tried to write again')
+    assert.equal(posts(), 1, 'posted the write again')
+    const lines = logged.grep(/\[chelonia\/kv\]|pubsub reconcile/).map(({ text }) => text)
     assert.deepEqual(lines, [])
   })
 
@@ -173,7 +182,7 @@ describe('chelonia/reset with a request that never settles', () => {
         const waited = !resetDone
         answer(new Response('', { status: 500 }))
         relay.onRequest = undefined
-        await Promise.all([sync, reset])
+        await within(Promise.all([sync, reset]), 'the sync and the reset')
         assert.ok(waited, `resetDrainTimeout: ${String(value)} did not wait`)
       }
     } finally {

@@ -119,12 +119,15 @@ src/
 ├── functions.ts          # CID creation, blake32Hash, base64 utilities
 ├── utils.ts              # Key lookup, permissions, event stream, abort and close event utilities
 ├── errors.ts             # Custom error classes via ChelErrorGenerator factory
+├── internal-errors.ts    # Errors kept out of the package root (`ChelErrorKvMaxAttempts`)
 ├── events.ts             # Event name constants
 ├── constants.ts          # INVITE_STATUS enum
 ├── persistent-actions.ts # PersistentAction queue with retry
 ├── journal.ts            # Per-contract state-change journal (diff + snapshots)
 ├── kv.ts                 # KV slots — declarative typed key/value store API
 ├── kv-runtime.ts         # KV runtime maps: created by _init, replaced by reset (internal)
+├── kv-height.ts          # KV height stamps, height waits and recovery syncs (internal)
+├── kv-checks.ts          # Re-entrancy, `maxAttempts` and signing/encryption key checks of the KV selectors (internal)
 ├── presets.ts            # Server preset for configuring Chelonia
 ├── time-sync.ts          # Server time sync: performance.now()-driven, Date.now() jumps (sleep) trigger correction + resync
 ├── timer-utils.ts        # timerDelay()/unrefTimer(): timers that can be disabled, clamped, and don't keep Node alive
@@ -179,6 +182,7 @@ Often the source file's default export is an array of the selector names it regi
 | `chelonia/private/journal/*` | `journal.ts` | Internal journal recorder — recordEvent |
 | `chelonia/kv/queuedSet` | `chelonia-utils.ts` | Optional queued raw KV setter |
 | `chelonia/kv/{defineSlot,update,read,sync,clear,status,refreshFilters}` | `kv.ts` | KV slots — declarative typed key/value API |
+| `chelonia/kv/withHeightRecovery` | `kv.ts` | The height recovery, for raw `kv/get` / `kv/set` calls |
 | `chelonia/externalStateSetup` | `local-selectors/` | External state synchronization |
 
 #### Key Public Selectors
@@ -281,7 +285,14 @@ Full documentation:
 - Selector reference and events: [docs/api.md](docs/api.md#kv-slots)
 - Public selectors: `chelonia/kv/defineSlot`, `chelonia/kv/update`,
   `chelonia/kv/read`, `chelonia/kv/sync`, `chelonia/kv/clear`,
-  `chelonia/kv/status`, `chelonia/kv/refreshFilters`
+  `chelonia/kv/status`, `chelonia/kv/refreshFilters`,
+  `chelonia/kv/withHeightRecovery`
+- Contract heights (a value that can't be verified yet is not absent;
+  check KV errors with `isKvHeightAhead`, `isKvHeightMalformed` and
+  `isKvConflict`, not `instanceof` or `e.name`): [docs/kv.md](docs/kv.md#contract-heights),
+  rules in [KV-REVAMPED.md §3.4](docs/specs/KV-REVAMPED.md#34-height-stamps-verifiability-and-recovery)
+- Never await `update`, `clear`, `queuedSet`, `sync` or `withHeightRecovery` from code
+  on the same contract's queue: they may never settle ([docs/kv.md](docs/kv.md#where-not-to-await))
 
 ### Contract State Structure
 
