@@ -109,7 +109,7 @@ describe('journal: defaultDiff', () => {
     )
   })
 
-  it('emits non-root remove for undefined values inside containers', () => {
+  it('removes a key whose value becomes undefined', () => {
     assert.deepStrictEqual(
       defaultDiff({ a: 1, b: 2 }, { a: 1, b: undefined }),
       [{ op: 'remove', path: '/b' }]
@@ -132,7 +132,9 @@ describe('journal: defaultDiff', () => {
     const before = { a: 1, b: { c: 2, d: 3 } }
     const after = { a: 1, b: { c: 9, e: 4 } }
     const patch = defaultDiff(before, after)
-    // Order: removes before adds inside same object, replaces in any order.
+    // Compared as a set: keys are independent, so the order of operations
+    // within one object is unspecified (a key that became `undefined` is
+    // removed among the `add`s). Only the order within an array is fixed.
     assert.deepStrictEqual(
       new Set(patch.map((p) => JSON.stringify(p))),
       new Set([
@@ -214,6 +216,131 @@ describe('journal: defaultDiff', () => {
     assert.deepStrictEqual(
       defaultDiff(['a', 'b'], grown),
       [{ op: 'add', path: '/2', value: null }]
+    )
+  })
+
+  it('treats an undefined array element as null, as JSON does', () => {
+    // `JSON.stringify` writes `null` for it, like for a hole. Read as
+    // absent, it got an `add` or `remove` that shifted every later element,
+    // or an `add` whose `value` a JSON round trip drops.
+    assert.deepStrictEqual(defaultDiff([0, 0, 0], [undefined, 0, 1]), [
+      { op: 'replace', path: '/0', value: null },
+      { op: 'replace', path: '/2', value: 1 }
+    ])
+    assert.deepStrictEqual(defaultDiff([undefined, 0], [1, 0]), [
+      { op: 'replace', path: '/0', value: 1 }
+    ])
+    assert.deepStrictEqual(defaultDiff(['a'], ['a', undefined]), [
+      { op: 'add', path: '/1', value: null }
+    ])
+    assert.deepStrictEqual(defaultDiff([undefined, 'x'], [null, 'x']), [])
+    const before = { list: [1, 0, 0] }
+    const after = { list: [undefined, undefined, 1] }
+    const patch = defaultDiff(before, after)
+    const reloaded = defaultApplyPatch(
+      JSON.parse(JSON.stringify(before)),
+      JSON.parse(JSON.stringify(patch))
+    )
+    assert.deepStrictEqual(reloaded, JSON.parse(JSON.stringify(after)))
+    assert.deepStrictEqual(defaultApplyPatch(before, patch), { list: [null, null, 1] })
+  })
+
+  it('records nothing for a key added or removed while it holds undefined', () => {
+    // `JSON.stringify` drops such a key: an `add` of it loses its `value`
+    // in a JSON round trip, and a `remove` of it finds no key in the state
+    // reloaded from JSON.
+    assert.deepStrictEqual(defaultDiff({ a: 1 }, { a: 1, b: undefined }), [])
+    assert.deepStrictEqual(defaultDiff({ a: 1, b: undefined }, { a: 1 }), [])
+    assert.deepStrictEqual(defaultDiff({ a: undefined }, { a: 2 }), [
+      { op: 'add', path: '/a', value: 2 }
+    ])
+  })
+
+  it('aligns arrays holding undefined as it aligns their JSON reload', () => {
+    // The alignment, the in-place rule and the pairing read an `undefined`
+    // element as `null` too, and a key holding `undefined` as absent. Read
+    // otherwise, elements fail to match or to pair, and the patch is not
+    // the one the reloaded state gets (most often a longer one).
+    const json = (v: unknown): unknown => JSON.parse(JSON.stringify(v))
+    const cases: Array<[unknown[], unknown[], JournalPatch[]]> = [
+      // Common suffix, an `undefined` nested in it, and an added element.
+      [[[undefined]], [undefined, [null]], [{ op: 'add', path: '/0', value: null }]],
+      // Common suffix: matching it leaves the edited element to be paired
+      // with its old version.
+      [[{ id: 0, n: 1, t: 'a' }, undefined], [null, { id: 0, n: 1, t: 'b' }, null], [
+        { op: 'add', path: '/0', value: null },
+        { op: 'replace', path: '/1/t', value: 'b' }
+      ]],
+      // Longest common subsequence.
+      [[undefined], [0, null, 0], [
+        { op: 'add', path: '/0', value: 0 },
+        { op: 'add', path: '/2', value: 0 }
+      ]],
+      // In-place rule: operations counted by position.
+      [[undefined, undefined, undefined], [0, null, 0], [
+        { op: 'replace', path: '/0', value: 0 },
+        { op: 'replace', path: '/2', value: 0 }
+      ]],
+      // Common prefix and suffix, with an `undefined` nested in them.
+      [[undefined, undefined, [undefined]], [undefined, [undefined], [null]], [
+        { op: 'replace', path: '/1', value: [null] }
+      ]],
+      [
+        [undefined, undefined, { id: 0, x: undefined }],
+        [undefined, { id: 0, x: undefined }, { id: 0 }],
+        [{ op: 'replace', path: '/1', value: { id: 0 } }]
+      ],
+      [
+        [undefined, undefined, { id: 0 }],
+        [undefined, { id: 0 }, { id: 0, x: undefined }],
+        [{ op: 'replace', path: '/1', value: { id: 0 } }]
+      ],
+      [[[[undefined], [1]]], [[[2], [1]], [[null], [1]]], [
+        { op: 'add', path: '/0', value: [[2], [1]] }
+      ]],
+      // In-place rule, counting inside elements that differ: a key or an
+      // element holding `undefined` is no operation. Counted as one, the
+      // alignment wins the tie and takes 3 operations.
+      [[undefined, undefined, { id: 1, x: undefined }], [0, undefined, { id: 0 }], [
+        { op: 'replace', path: '/0', value: 0 },
+        { op: 'replace', path: '/2/id', value: 0 }
+      ]],
+      [[undefined, undefined, { id: 0 }], [0, undefined, { id: 1, x: undefined }], [
+        { op: 'replace', path: '/0', value: 0 },
+        { op: 'replace', path: '/2/id', value: 1 }
+      ]],
+      [[undefined, undefined, [0, undefined]], [0, undefined, [1, null]], [
+        { op: 'replace', path: '/0', value: 0 },
+        { op: 'replace', path: '/2/0', value: 1 }
+      ]],
+      // Pairing by similarity, elements of nested arrays: the first element
+      // is the old version of the new one, which pairs with it, not with 'a'.
+      [[[[undefined, 1, 0], null, 1], 'a'], [[[null, 1, 0], null]], [
+        { op: 'remove', path: '/1' },
+        { op: 'remove', path: '/0/2' }
+      ]],
+      // Whole elements that differ only by a key holding `undefined`: an
+      // append after one, and a ring of them.
+      [[{ id: 0, x: undefined }], [{ id: 0 }, { id: 1 }], [
+        { op: 'add', path: '/1', value: { id: 1 } }
+      ]],
+      [
+        [{ id: 0, x: undefined }, { id: 1, x: undefined }, { id: 2, x: undefined }],
+        [{ id: 1 }, { id: 2 }, { id: 3 }],
+        [{ op: 'remove', path: '/0' }, { op: 'add', path: '/2', value: { id: 3 } }]
+      ]
+    ]
+    for (const [before, after, expected] of cases) {
+      const label = `${JSON.stringify(before)} -> ${JSON.stringify(after)}`
+      assert.deepStrictEqual(json(defaultDiff(before, after)), expected, label)
+      assert.deepStrictEqual(defaultDiff(json(before), json(after)), expected, label)
+    }
+    // Common prefix. Read as `undefined`, the first element only changes
+    // which of two equal elements is removed, so that patch is not pinned:
+    // it only has to be the one the reloaded state gets.
+    assert.deepStrictEqual(
+      json(defaultDiff([undefined, null], [null])),
+      defaultDiff([null, null], [null])
     )
   })
 })
@@ -522,6 +649,76 @@ describe('journal: defaultDiff array alignment', () => {
       { op: 'add', path: '/1', value: record(3) },
       { op: 'add', path: '/2', value: record(4) }
     ])
+  })
+
+  it('aligns and pairs elements as JSON has them, a key holding undefined absent', () => {
+    // Chelonia records an event on a JSON copy of the previous state, so the
+    // `undefined` an event writes is in the next event's before-state only.
+    // Read as present, it kept every element from matching its copy, or
+    // from pairing with its edited version, and arrays were rewritten.
+    const json = (v: unknown): unknown => JSON.parse(JSON.stringify(v))
+    const optional = { replyTo: undefined, editedAt: undefined, pinned: undefined }
+    // A record of 490 fields, and 30 optional ones holding `undefined`.
+    const large = (id: number, text: string, withOptional: boolean) => {
+      const r: Record<string, unknown> = { id }
+      for (let i = 0; i < 490; i++) r[`f${i}`] = `v${i}`
+      if (withOptional) for (let i = 0; i < 30; i++) r[`o${i}`] = undefined
+      r.text = text
+      return r
+    }
+    // Compared as sets, as the order within one object is unspecified (see
+    // `defaultDiff`). Applying the patch checks the order within an array.
+    const asSet = (p: unknown) => new Set((p as JournalPatch[]).map((o) => JSON.stringify(o)))
+    const cases: Array<[unknown, unknown, JournalPatch[]]> = [
+      // A ring that dropped one and appended one.
+      [msgs(0, 5).map((m) => ({ ...m, unread: undefined })), msgs(1, 5), [
+        { op: 'remove', path: '/0' },
+        { op: 'add', path: '/4', value: msg(5) }
+      ]],
+      // An append, both messages holding optional keys as `undefined`,
+      // which pairing counted as entries the two have in common.
+      [[{ id: 1, ...optional }], [{ id: 1 }, { id: 2, ...optional }], [
+        { op: 'add', path: '/1', value: { id: 2 } }
+      ]],
+      // The same JSON, with the `undefined` moved to the other element.
+      [[{ x: undefined }, {}], [{}, { x: undefined }], []],
+      [[[undefined], [null]], [[null], [undefined]], []],
+      // An edited message next to a removed one: keys holding `undefined`
+      // do not count toward its size.
+      [[msg(0), { ...msg(1), ...optional }], [{ ...msg(1), text: 'edited' }], [
+        { op: 'remove', path: '/0' },
+        { op: 'replace', path: '/0/text', value: 'edited' }
+      ]],
+      // Nor in the items of a list inside it, aligned while pairing.
+      [
+        [{ id: 0, list: [] }, { id: 1, list: [1, 2, 3].map((k) => ({ k, z: undefined })), t: 'a' }],
+        [{ id: 1, list: [1, 2, 3, 4].map((k) => ({ k })), t: 'b' }],
+        [
+          { op: 'remove', path: '/0' },
+          { op: 'add', path: '/0/list/3', value: { k: 4 } },
+          { op: 'replace', path: '/0/t', value: 'b' }
+        ]
+      ],
+      // Nor in the cost of pairing, which gives up on records of about 500
+      // keys: a large record next to a removed one is still paired with its
+      // edited version, as in the JSON copy.
+      [[large(0, 'a', true), large(1, 'a', true)], [large(1, 'b', false)], [
+        { op: 'remove', path: '/0' },
+        { op: 'replace', path: '/0/text', value: 'b' }
+      ]]
+    ]
+    const show = (v: unknown) => JSON.stringify(v).slice(0, 200)
+    for (const [before, after, expected] of cases) {
+      const label = `${show(before)} -> ${show(after)}`
+      const patch = defaultDiff(before, after)
+      assert.deepStrictEqual(asSet(json(patch)), asSet(expected), label)
+      assert.deepStrictEqual(
+        defaultApplyPatch(json(before), json(patch) as JournalPatch[]),
+        json(after),
+        label
+      )
+      assert.deepStrictEqual(asSet(defaultDiff(json(before), json(after))), asSet(expected), label)
+    }
   })
 })
 
@@ -1003,6 +1200,40 @@ describe('journal: applyRedactions', () => {
     assert.deepStrictEqual(cloneValue(nested), [[null, 'b']])
   })
 
+  it('reads undefined as JSON does: skips a key holding it, passes null for an element', () => {
+    // The next event sees the state through a JSON round trip, which drops
+    // such a key and writes `null` for such an element. Redacting the key,
+    // or the element as `undefined`, gave a projection that the next event
+    // did not reproduce, so it recorded a change that never happened.
+    const seen: unknown[] = []
+    const redact = (v: unknown) => {
+      seen.push(v)
+      return '[R]'
+    }
+    const sites: RedactionSiteMap = new Map()
+    const out = applyRedactions(
+      { meta: { a: undefined, b: 1 }, tags: [undefined, 'x'], lit: { k: undefined } },
+      [
+        { path: 'meta.*', redact },
+        { path: 'tags.*', redact },
+        { path: 'lit.k', redact }
+      ],
+      'test/contract',
+      sites
+    )
+    assert.deepStrictEqual(seen, [1, null, 'x'])
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(out)), {
+      meta: { b: '[R]' },
+      tags: ['[R]', '[R]'],
+      lit: {}
+    })
+    assert.deepStrictEqual([...sites.entries()], [
+      ['/meta/b', { original: 1, replacement: '[R]' }],
+      ['/tags/0', { original: null, replacement: '[R]' }],
+      ['/tags/1', { original: 'x', replacement: '[R]' }]
+    ])
+  })
+
   it('passes JSON-safe redactor results through unchanged', () => {
     const out = applyRedactions(
       { a: 'v' },
@@ -1396,7 +1627,6 @@ describe('journal: deepEqualJSONType', () => {
       [{ a: 1 }, { a: 2 }],
       [{ a: 1 }, { a: 1, b: 2 }],
       [{ a: 1, b: 2 }, { a: 1 }],
-      [{ a: undefined }, {}],
       [[1, 2], [1, 2]],
       [[1, 2], [1, 2, 3]],
       [[1, 2], { 0: 1, 1: 2 }],
@@ -1411,6 +1641,17 @@ describe('journal: deepEqualJSONType', () => {
         defaultDiff(a, b).length === 0,
         `disagreed on ${JSON.stringify(a)} vs ${JSON.stringify(b)}`
       )
+    }
+    // Except on `undefined` inside a value, which the diff reads as JSON does
+    // (a key holding it as absent, an array element holding it as `null`) and
+    // `deepEqualJSONType` tells apart. Equal still means an empty diff.
+    const undefinedSamples: Array<[unknown, unknown]> = [
+      [{ a: undefined }, {}],
+      [[undefined, 1], [null, 1]]
+    ]
+    for (const [a, b] of undefinedSamples) {
+      assert.strictEqual(deepEqualJSONType(a, b), false)
+      assert.deepStrictEqual(defaultDiff(a, b), [])
     }
   })
 
@@ -1902,6 +2143,30 @@ describe('journal: synthesizeRedactedChangeOps', () => {
       assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
     })
 
+    it('marks a hidden edit of a message that held undefined, next to a deleted one', () => {
+      // The previous event left optional keys `undefined` on message 1, and
+      // this event's after-state, a JSON copy, lacks them. Read as present,
+      // they kept message 1 from matching its old version (or, when it also
+      // changed visibly, from pairing with it): it was removed and added
+      // again, so its hidden edit went unmarked.
+      const optional = {
+        replyTo: undefined, editedAt: undefined, pinned: undefined, unread: undefined
+      }
+      const before = { messages: [msg(0), { ...msg(1), ...optional }, msg(2)] }
+      for (const height of [1, 10]) {
+        const after = { messages: [{ ...msg(1), height, text: 'secret edited' }, msg(2)] }
+        const { patch, redactedBefore, redactedAfter } = runPipeline(before, after, textRedaction)
+        const visible: JournalPatch[] = [{ op: 'remove', path: '/messages/0' }]
+        if (height !== 1) visible.push({ op: 'replace', path: '/messages/0/height', value: height })
+        assert.deepStrictEqual(patch.filter((p) => !p.redacted), visible)
+        assert.deepStrictEqual(markersOf(patch), ['/messages/0/text'])
+        assert.deepStrictEqual(
+          JSON.parse(JSON.stringify(defaultApplyPatch(redactedBefore, patch))),
+          redactedAfter
+        )
+      }
+    })
+
     it('marks a whole-array site only when a hidden part changed', () => {
       const wholeArray: JournalRedaction[] = [{
         path: 'messages',
@@ -2019,6 +2284,48 @@ describe('journal: hasHiddenChange', () => {
       hasHiddenChange(site('SAME', '[R]'), site('SAME', '[R]')),
       false
     )
+  })
+
+  it('reports no hidden change when the originals differ only by undefined', () => {
+    // JSON drops a key holding `undefined` and writes `null` for an array
+    // element holding it, so the originals have the same JSON.
+    assert.strictEqual(
+      hasHiddenChange(site({ a: 1, b: undefined }, '[R]'), site({ a: 1 }, '[R]')),
+      false
+    )
+    assert.strictEqual(
+      hasHiddenChange(site([undefined, 'x'], '[R]'), site([null, 'x'], '[R]')),
+      false
+    )
+    // Also where `deepEqualJSONType` matches each element with the other
+    // one, as if they had shifted: the JSON is still the same.
+    assert.strictEqual(
+      hasHiddenChange(site([{ x: undefined }, {}], '[R]'), site([{}, { x: undefined }], '[R]')),
+      false
+    )
+    assert.strictEqual(
+      hasHiddenChange(site({ a: 1, b: undefined }, '[R]'), site({ a: 2 }, '[R]')),
+      true
+    )
+  })
+
+  it('stops comparing the originals at their first difference', () => {
+    // Under a constant redactor the first difference decides, so a large
+    // hidden value must not be walked (or diffed and cloned) any further.
+    let reads = 0
+    const counted = (values: unknown[]): unknown[] => {
+      const arr: unknown[] = []
+      values.forEach((v, i) => Object.defineProperty(arr, i, {
+        get: () => { reads++; return v },
+        enumerable: true
+      }))
+      return arr
+    }
+    const ids = Array.from({ length: 100 }, (_, i) => i)
+    const before = counted(ids.map((i) => ({ id: i })))
+    const after = counted(ids.map((i) => ({ id: i + 1 })))
+    assert.strictEqual(hasHiddenChange(site(before, '[R]'), site(after, '[R]')), true)
+    assert.strictEqual(reads, 2)
   })
 
   it('reports a hidden change under a partial (container) redactor', () => {

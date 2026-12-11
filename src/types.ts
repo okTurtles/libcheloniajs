@@ -239,7 +239,11 @@ export type JournalEntry =
 // `redact` is invoked with the value found at the path, a disposable copy
 // of the resolved segments, and the contract's name/type (e.g.
 // `gi.contracts/group`) so a shared redactor can branch on which contract
-// the value belongs to. It MUST be pure, MUST NOT mutate its arguments,
+// the value belongs to. The location is read as JSON has it, since the next
+// event sees the state through a JSON round trip: a key holding
+// `undefined` is skipped, and an array element holding it is passed as
+// `null`. A container is passed as the state holds it, `undefined` inside
+// it included. `redact` MUST be pure, MUST NOT mutate its arguments,
 // and MUST return a JSON-safe replacement (null / string / boolean /
 // finite number / arrays / plain objects thereof): the journal is
 // persisted as plain JSON. Non-JSON-safe results are substituted with a

@@ -182,11 +182,13 @@ the marker is safe to hand to any conformant JSON Patch library.
 Arrays are aligned by element, not compared index by index, so an
 element that only shifted is not rewritten:
 
-- **Alignment.** Elements equal on both sides are matched in order. A
-  ring buffer that drops its oldest entry and appends a new one records
-  one `remove` and one `add`; deleting or prepending an element records
-  a single operation. An element that moved past others (`a` when
-  `[a, b, c]` becomes `[b, c, a]`) is removed and added again.
+- **Alignment.** Elements equal on both sides are matched in order,
+  reading `undefined` as JSON does (see
+  [Supported state shape](#supported-state-shape)). A ring buffer that
+  drops its oldest entry and appends a new one records one `remove` and
+  one `add`; deleting or prepending an element records a single
+  operation. An element that moved past others (`a` when `[a, b, c]`
+  becomes `[b, c, a]`) is removed and added again.
 - **In-place replacement.** Between two matched elements, as many
   elements on each side are diffed field by field with the ones whose
   place they took, as with index-by-index diffing. An array that kept
@@ -315,6 +317,17 @@ already-redacted view.
     bookkeeping, but don't rely on that),
   - Return a **JSON-safe** replacement: `null`, strings, booleans,
     finite numbers, and arrays / plain objects thereof.
+- `redact` is called only where JSON has a value: a key holding
+  `undefined` is skipped like a missing key, and an array element
+  holding `undefined` is passed as `null`, which `JSON.stringify` writes
+  in its place. So `redact` never receives `undefined`, and the next
+  event, which gets the state through a JSON round trip, projects the
+  same value. A container is passed as the state holds it, though, keys
+  holding `undefined` included: a redactor that lists them
+  (`Object.keys(v)`) makes the next event record a change, and one that
+  copies them (`{ ...v }`) returns a result holding `undefined`, which
+  is not JSON-safe (see below): the event that wrote the `undefined`
+  records the sentinel, and the next one removes it.
 
 Non-JSON-safe results (`undefined`, `BigInt`, symbols, functions,
 non-finite numbers, class instances, cycles, and holes in a sparse
@@ -348,9 +361,11 @@ is why values that do serialize but come back reshaped — a `Date`
 becomes a string, an array hole becomes `null`, an array's non-index
 key disappears — are rejected as well.
 
-Holes in contract state itself are treated differently: they are data
-rather than caller error, so the journal reads them as `null` (their
-exact JSON equivalent) instead of flagging them. See
+Holes and `undefined` in contract state itself are treated differently:
+they are data rather than caller error, so the journal's diff, and its
+redactions where a path ends on them, read them as their exact JSON
+equivalent (`null` for a hole or an `undefined` element, absent for a
+key holding `undefined`) instead of flagging them. See
 [Supported state shape](#supported-state-shape).
 
 Both kinds of misbehaviour (a throwing redactor and a non-JSON-safe
@@ -385,7 +400,10 @@ recorder applies redactions, detects hidden changes and emits markers
 on its own.
 
 For structural cloning and JSON-shaped deep equality, import `cloneValue`
-and `deepEqualJSONType` from `turtledash`.
+and `deepEqualJSONType` from `turtledash`. Unlike `defaultDiff`,
+`deepEqualJSONType` tells `undefined` apart from its JSON form:
+`{ a: undefined }` and `{}` are unequal, and so are `[undefined]` and
+`[null]`, though the diff between them is empty.
 
 #### `applyRedactions(state, redactions, contractName, sites?)`
 
@@ -399,7 +417,9 @@ Pass a `RedactionSiteMap` (a plain `Map`) as `sites` to learn what was
 redacted where: each redacted leaf is recorded as its JSON Pointer
 mapped to `{ original, replacement }`. This is the only way to recover
 that information, because the returned projection deliberately keeps no
-trace of the originals.
+trace of the originals. A key holding `undefined` is not redacted, so it
+has no site, and an array element holding `undefined` is recorded with
+`original: null`.
 
 > `original` is a **live reference** into `state`, not a copy. Treat
 > the map as read-only and read it before `state` can change.
@@ -744,22 +764,50 @@ Either:
 - Swap in a `structuredClone`-based `diff`/`applyPatch` override (see
   next section).
 
-Two JSON-shape details worth knowing:
+JSON-shape details worth knowing:
 
-- **Array holes read as `null`.** A sparse array (`[1, , 3]`) has no
-  JSON representation; `JSON.stringify` writes `null` in the hole. The
-  journal does the same when cloning, diffing and comparing state, so a
-  hole can never be mistaken for a missing index — which would
-  otherwise produce an insert/delete that shifts every later element and
-  leave `reconstruct` returning an array of the wrong length.
-- **Own keys explicitly set to `undefined` do not survive replay.** The
-  journal's clone keeps them faithfully (`{ a: undefined }` clones to
-  `{ a: undefined }`, so a same-session `chelonia/journal/get` snapshot
-  still has the key), but `defaultDiff` treats `undefined` as "absent"
-  — matching `JSON.stringify`, where `{ a: undefined }` serializes to
-  `{}` — so `reconstruct` never produces them. State that needs to
-  distinguish "absent" from "present but undefined" must supply a custom
-  `diff` / `applyPatch`.
+- **Array holes and `undefined` elements read as `null`.** A sparse
+  array (`[1, , 3]`) has no JSON representation; `JSON.stringify` writes
+  `null` in the hole, and for an `undefined` element too. `defaultDiff`
+  reads both as `null`, so neither can be mistaken for a missing index —
+  which would otherwise produce an insert/delete that shifts every later
+  element and leave `reconstruct` failing or returning an array of the
+  wrong length. A redactor gets `null` for them too (see
+  [Redactions](#redactions)).
+- **Own keys holding `undefined` read as absent.** `defaultDiff` treats
+  a key holding `undefined` as absent — matching `JSON.stringify`, where
+  `{ a: undefined }` serializes to `{}` — so adding or removing it while
+  it holds `undefined` records nothing, and setting it to `undefined`
+  records a `remove`. A redaction skips such a key (see
+  [Redactions](#redactions)). State that needs to distinguish "absent"
+  from "present but undefined" must supply a custom `diff` /
+  `applyPatch`.
+- **`undefined` lasts until the journal is reloaded from JSON.** The
+  journal's clone writes `null` for a hole but keeps `undefined`
+  (`{ a: undefined }` clones to `{ a: undefined }`, `[undefined]` to
+  `[undefined]`), so snapshots, `add` / `replace` values that contain it
+  and `chelonia/journal/get` hold it until then. Within the session,
+  `reconstruct` can therefore return `undefined` where a snapshot or an
+  operation's value captured it, even after the next event (which
+  Chelonia applies to a JSON copy of the state) dropped the key or
+  turned the element into `null`: that change records nothing. The
+  result still serializes to the same JSON as the redacted HEAD state,
+  and once the journal is reloaded from JSON, `reconstruct` never
+  produces `undefined`.
+- **`NaN` and `±Infinity` are compared as numbers.** `JSON.stringify`
+  writes `null` for them, but the diff does not read them as `null`.
+  So the event after one that wrote them, which Chelonia applies to a
+  JSON copy of the state, records a `replace` with `null` for each,
+  and array elements holding them match no element of that copy: a
+  ring of 5 such elements that drops one and appends one records 10
+  operations instead of 2.
+- **Functions and symbols are not supported.** `JSON.stringify` drops
+  them under a key and writes `null` for them in an array, as for
+  `undefined`, but the journal records them as values. Once the journal
+  is reloaded from JSON, an `add` or `replace` of one has lost its
+  `value`, and `reconstruct` fails until the next snapshot. Chelonia
+  processes every event on a JSON copy of the state, so they are gone
+  from contract state after the next event anyway.
 
 ---
 

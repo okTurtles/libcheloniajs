@@ -86,13 +86,15 @@ export function parseDottedPath (path: string): string[] {
 
 // Produce a JSON-Patch-style diff transforming `before` into `after`.
 // Output order is recursive (parent before children). The patches array
-// is NOT globally sorted deepest-first.
+// is NOT globally sorted deepest-first. Within one object the order of the
+// operations on its keys is unspecified, as keys are independent.
 //
 // Arrays are aligned rather than compared index by index, so a ring
 // buffer that drops its oldest element and appends a new one costs one
 // `remove` and one `add` instead of a rewrite of every element. Elements
-// equal on both sides are matched in order (common prefix and suffix,
-// then a longest common subsequence). Between two matches, elements
+// equal under `jsonEqual` (`undefined` read as JSON has it, though `NaN`
+// is not `null`) are matched in order (common prefix and suffix, then a
+// longest common subsequence). Between two matches, elements
 // replaced in place (as many on each side) are diffed field by field by
 // position, and so is a whole same-length array when that takes fewer
 // operations than the alignment, unless it is a ring of objects or arrays
@@ -136,13 +138,10 @@ function diffInto (
   }
   if (after === undefined) {
     // RFC 6902 does not define `remove` at the document root, so we emit
-    // `replace` with `null` at root instead. At non-root positions, a
-    // proper `remove` is well-defined and that's what we use.
-    if (segments.length === 0) {
-      out.push({ op: 'replace', path, value: null })
-    } else {
-      out.push({ op: 'remove', path })
-    }
+    // `replace` with `null` instead. Only the root gets here: below it, a
+    // key holding `undefined` counts as absent and an array element reads
+    // as `null`.
+    out.push({ op: 'replace', path, value: null })
     return
   }
 
@@ -165,27 +164,39 @@ function diffInto (
     return
   }
 
-  // Plain objects.
+  // Plain objects. A key holding `undefined` counts as absent, as
+  // `JSON.stringify` drops it: once persisted, an `add` of it would have
+  // lost its `value`, and a `remove` of it would find no such key in the
+  // state reloaded from JSON. Each value is read once, as this loop is the
+  // hot path of every diff, so the `remove` of a key that now holds
+  // `undefined` comes among the `add`s (see above: the order within an
+  // object does not matter).
   const bObj = before as Record<string, unknown>
   const aObj = after as Record<string, unknown>
   const bKeys = Object.keys(bObj)
   const aKeys = Object.keys(aObj)
   const aSet = new Set(aKeys)
   for (const k of bKeys) {
-    if (!aSet.has(k)) {
+    if (!aSet.has(k) && bObj[k] !== undefined) {
       out.push({ op: 'remove', path: segmentsToPointer([...segments, k]) })
     }
   }
   const bSet = new Set(bKeys)
   for (const k of aKeys) {
-    if (!bSet.has(k)) {
+    const value = aObj[k]
+    const prev = bSet.has(k) ? bObj[k] : undefined
+    if (value === undefined) {
+      if (prev !== undefined) {
+        out.push({ op: 'remove', path: segmentsToPointer([...segments, k]) })
+      }
+    } else if (prev === undefined) {
       out.push({
         op: 'add',
         path: segmentsToPointer([...segments, k]),
-        value: cloneValue(aObj[k])
+        value: cloneValue(value)
       })
     } else {
-      diffInto(bObj[k], aObj[k], [...segments, k], out)
+      diffInto(prev, value, [...segments, k], out)
     }
   }
 }
@@ -211,15 +222,92 @@ const GAP_PAIRING_LIMIT = 256
 // adding them visits anyway. `pairWeight` charges a unit per value it
 // visits or compares, per key of every after-side object it reads and per
 // element of every pair of arrays it aligns. Past that the gap is paired
-// by position.
+// by position. A before-side key holding `undefined` is skipped without a
+// charge, as the JSON copy of that state has no such key, but only as
+// many times as the budget has units, so such keys cannot make pairing
+// slow either.
 const PAIRING_BUDGET_PER_VALUE = 2
 const PAIRING_BUDGET_BASE = 1024
 
-type Budget = { left: number }
+// `left`: units of work left; `skips`: keys holding `undefined` that may
+// still be skipped without a charge (see `PAIRING_BUDGET_PER_VALUE`).
+type Budget = { left: number; skips: number }
 
-// Elements are read with `readJSONIndex` throughout: a hole must compare
-// and be emitted as `null`, not as an absent index, or an add/remove would
-// splice the array and shift every later element.
+// An array element as JSON has it: a hole, or an element holding
+// `undefined`, reads as `null`, which `JSON.stringify` writes in its place.
+// Elements are read this way throughout: read as absent, such an element
+// would get an `add` or `remove`, which splices the array and shifts every
+// later element, or an `add` whose `value` is lost once persisted. Whole
+// elements are compared the same way (see `jsonEqual`). `arr[i]` is
+// `undefined` for a hole too, so `readJSONIndex`'s `in` check would only
+// cost time.
+function readElement (arr: unknown[], i: number): unknown {
+  return arr[i] ?? null
+}
+
+// Whether a key of `keys` holds `undefined` in `obj`.
+function holdsUndefined (obj: Record<string, unknown>, keys: string[]): boolean {
+  for (const k of keys) if (obj[k] === undefined) return true
+  return false
+}
+
+// Number of keys of `keys` that do not hold `undefined` in `obj`.
+function countDefined (obj: Record<string, unknown>, keys: string[]): number {
+  let n = 0
+  for (const k of keys) if (obj[k] !== undefined) n++
+  return n
+}
+
+// `deepEqualJSONType` reading `undefined` as `diffInto` does: a key holding
+// it counts as absent, an array element holding it reads as `null`. So it
+// is true exactly when `defaultDiff(b, a)` is empty. Arrays are aligned
+// with it, not with `deepEqualJSONType`: Chelonia records an event on a
+// JSON copy of the previous state, so after an event writes `undefined`
+// the next one's before-state still holds it and its after-state does not,
+// and elements that differ only by it would match nothing (each one then
+// diffed with a neighbour, or removed and added again).
+function jsonEqual (b: unknown, a: unknown): boolean {
+  if (b === a) return true
+  // Primitives first, and containers in a separate function, so that this
+  // stays small: aligning an array of primitives calls it for each pair it
+  // compares, and with the container checks inline that cost about 25%.
+  if (b === null || typeof b !== 'object') return deepEqualJSONType(b, a)
+  return jsonEqualContainer(b, a)
+}
+
+// `jsonEqual` when `b` is an object.
+function jsonEqualContainer (b: object, a: unknown): boolean {
+  if (Array.isArray(b)) {
+    if (!Array.isArray(a) || b.length !== a.length) return false
+    for (let i = 0; i < b.length; i++) {
+      if (!jsonEqual(readElement(b, i), readElement(a, i))) return false
+    }
+    return true
+  }
+  if (isPlainObject(b) && isPlainObject(a)) {
+    const bObj = b as Record<string, unknown>
+    const aObj = a as Record<string, unknown>
+    const bKeys = Object.keys(bObj)
+    const aKeys = Object.keys(aObj)
+    // Key counts tell objects apart at once only when no key holds `undefined`.
+    if (
+      bKeys.length !== aKeys.length &&
+      !holdsUndefined(bObj, bKeys) && !holdsUndefined(aObj, aKeys)
+    ) return false
+    let n = 0
+    for (const k of bKeys) {
+      const v = bObj[k]
+      if (v === undefined) continue
+      if (!has(aObj, k) || !jsonEqual(v, aObj[k])) return false
+      n++
+    }
+    // Every key of `b` not holding `undefined` is a key of `a` holding an
+    // equal value, so they are equal unless `a` has more such keys.
+    return aKeys.length === n || countDefined(aObj, aKeys) === n
+  }
+  return deepEqualJSONType(b, a)
+}
+
 function diffArrays (
   bArr: unknown[],
   aArr: unknown[],
@@ -227,7 +315,7 @@ function diffArrays (
   out: JournalPatch[]
 ): void {
   const [start, suffix, matches] = alignArrays(
-    bArr, aArr, deepEqualJSONType, LCS_BUDGET_PER_ELEMENT, LCS_BUDGET_BASE, true
+    bArr, aArr, jsonEqual, LCS_BUDGET_PER_ELEMENT, LCS_BUDGET_BASE, true
   )
   // Before indices to remove, ascending, and `[afterIndex, beforeIndex]`
   // pairs for every after element that needs an operation, ascending, with
@@ -258,7 +346,7 @@ function diffArrays (
   // in-place edits of repeated values often align that way.
   if (matches && matches.length > 0 && bArr.length === aArr.length) {
     const offset = matches[0] - matches[1]
-    const moved = readJSONIndex(aArr, matches[1])
+    const moved = readElement(aArr, matches[1])
     let shifted = offset !== 0 && start === 0 && suffix === 0 &&
       typeof moved === 'object' && moved !== null
     for (let p = 2; shifted && p < matches.length; p += 2) {
@@ -272,7 +360,7 @@ function diffArrays (
       for (let k = start, q = matches.length - 2; k < end && inPlace < aligned; k++) {
         while (q >= 0 && matches[q] < k) q -= 2
         if (q >= 0 && matches[q] === k && matches[q + 1] === k) continue
-        inPlace += minDiffOps(readJSONIndex(bArr, k), readJSONIndex(aArr, k), aligned - inPlace)
+        inPlace += minDiffOps(readElement(bArr, k), readElement(aArr, k), aligned - inPlace)
       }
       if (inPlace < aligned) {
         removes.length = 0
@@ -291,27 +379,28 @@ function diffArrays (
       out.push({
         op: 'add',
         path: segmentsToPointer([...segments, String(ai)]),
-        value: cloneValue(readJSONIndex(aArr, ai))
+        value: cloneValue(readElement(aArr, ai))
       })
     } else {
-      diffInto(readJSONIndex(bArr, bi), readJSONIndex(aArr, ai), [...segments, String(ai)], out)
+      diffInto(readElement(bArr, bi), readElement(aArr, ai), [...segments, String(ai)], out)
     }
   }
 }
 
 // Operations `diffInto` emits to turn `b` into `a` when arrays inside them
 // are diffed by position, counted until they reach `limit`: none if they
-// are equal; for two plain objects, one per key they do not share plus
-// those for the values under each shared key; for two arrays of one
-// length, those for the elements at each index; otherwise one. That is a
-// lower bound, except for two arrays whose elements shifted, which
-// `diffArrays` aligns in fewer operations.
+// are equal; for two plain objects, one per key they do not share (a key
+// holding `undefined` counts as absent, as in `diffInto`) plus those for
+// the values under each shared key; for two arrays of one length, those
+// for the elements at each index; otherwise one. That is a lower bound,
+// except for two arrays whose elements shifted, which `diffArrays` aligns
+// in fewer operations.
 function minDiffOps (b: unknown, a: unknown, limit: number): number {
   if (b === a) return 0
   if (Array.isArray(b) && Array.isArray(a) && b.length === a.length) {
     let n = 0
     for (let i = 0; i < b.length && n < limit; i++) {
-      n += minDiffOps(readJSONIndex(b, i), readJSONIndex(a, i), limit - n)
+      n += minDiffOps(readElement(b, i), readElement(a, i), limit - n)
     }
     return n
   }
@@ -321,10 +410,10 @@ function minDiffOps (b: unknown, a: unknown, limit: number): number {
   let n = 0
   for (const k of Object.keys(bObj)) {
     if (n >= limit) return n
-    n += has(aObj, k) ? minDiffOps(bObj[k], aObj[k], limit - n) : 1
+    n += minDiffOps(bObj[k], has(aObj, k) ? aObj[k] : undefined, limit - n)
   }
   for (const k of Object.keys(aObj)) {
-    if (!has(bObj, k)) n++
+    if (!has(bObj, k) && aObj[k] !== undefined) n++
   }
   return n
 }
@@ -350,14 +439,14 @@ function alignArrays (
   let aEnd = aArr.length
   while (
     start < bEnd && start < aEnd &&
-    equal(readJSONIndex(bArr, start), readJSONIndex(aArr, start))
+    equal(readElement(bArr, start), readElement(aArr, start))
   ) start++
   // If the lengths are equal, the suffix loop can reach (start, start),
   // the pair the prefix loop already found unequal.
   const stop = pure && bArr.length === aArr.length ? start + 1 : start
   while (
     bEnd > stop && aEnd > stop &&
-    equal(readJSONIndex(bArr, bEnd - 1), readJSONIndex(aArr, aEnd - 1))
+    equal(readElement(bArr, bEnd - 1), readElement(aArr, aEnd - 1))
   ) {
     bEnd--
     aEnd--
@@ -408,7 +497,7 @@ function lcsPairs (
       let y = x - k
       while (x < n && y < m) {
         if (--budget < 0) return null
-        if (!equal(readJSONIndex(bArr, bLo + x), readJSONIndex(aArr, aLo + y))) break
+        if (!equal(readElement(bArr, bLo + x), readElement(aArr, aLo + y))) break
         x++
         y++
       }
@@ -501,10 +590,11 @@ function pairBySimilarity (
   ga: number,
   pairedWith: Int32Array
 ): boolean {
-  const work = { left: PAIRING_BUDGET_BASE }
+  const work = { left: PAIRING_BUDGET_BASE, skips: 0 }
   for (let c = 0; c < ga; c++) {
-    work.left += PAIRING_BUDGET_PER_VALUE * countValues(readJSONIndex(aArr, aLo + c))
+    work.left += PAIRING_BUDGET_PER_VALUE * countValues(readElement(aArr, aLo + c))
   }
+  work.skips = work.left
   // best[r * cols + c]: highest total weight pairing bArr[bLo + r..] with
   // aArr[aLo + c..]. Weight-0 pairs, which must not be paired, cannot
   // raise it (best never grows with r or c); the walk skips them.
@@ -513,7 +603,7 @@ function pairBySimilarity (
   const best = new Int32Array((gb + 1) * cols)
   for (let r = gb - 1; r >= 0; r--) {
     for (let c = ga - 1; c >= 0; c--) {
-      const w = pairWeight(readJSONIndex(bArr, bLo + r), readJSONIndex(aArr, aLo + c), work)
+      const w = pairWeight(readElement(bArr, bLo + r), readElement(aArr, aLo + c), work)
       if (work.left < 0) return false
       weight[r * ga + c] = w
       best[r * cols + c] = Math.max(
@@ -565,30 +655,42 @@ function pairWeight (b: unknown, a: unknown, work: Budget): number {
   const bObj = b as Record<string, unknown>
   const aObj = a as Record<string, unknown>
   const bKeys = Object.keys(bObj)
-  const aSize = Object.keys(aObj).length
-  work.left -= aSize
+  const aKeys = Object.keys(aObj)
+  work.left -= aKeys.length
+  // A key holding `undefined` counts as absent, as in `diffInto`: it is
+  // neither in the size nor an entry the two have in common. Nor is it
+  // charged (see `PAIRING_BUDGET_PER_VALUE`): charged, it made large
+  // elements next to a removed one pair by position where the state's JSON
+  // copy pairs them.
+  let bSize = 0
   for (const k of bKeys) {
-    if (--work.left < 0) return 0
-    if (!has(aObj, k)) continue
     const bv = bObj[k]
+    if (bv === undefined) {
+      if (--work.skips >= 0) continue
+      work.left = -1
+      return 0
+    }
+    if (--work.left < 0) return 0
+    bSize++
+    if (!has(aObj, k)) continue
     const av = aObj[k]
     const nested = Array.isArray(bv) ? Array.isArray(av) : isPlainObject(bv) && isPlainObject(av)
     // Otherwise not two containers of one kind: `deepEqualJSONType` is quick.
     if (nested ? pairWeight(bv, av, work) > 0 : deepEqualJSONType(bv, av)) n++
   }
-  const size = Math.max(bKeys.length, aSize)
+  const size = Math.max(bSize, countDefined(aObj, aKeys))
   return 2 * n > size || size === 0 ? 1 + n : 0
 }
 
-// `deepEqualJSONType`, charging `work` a unit per value visited and per
-// key of each after-side object, and false once `work` is spent.
+// `jsonEqual`, charging `work` a unit per value visited and per key of
+// each after-side object, and false once `work` is spent.
 function same (b: unknown, a: unknown, work: Budget): boolean {
   if (--work.left < 0) return false
   if (b === a) return true
   if (Array.isArray(b) && Array.isArray(a)) {
     if (b.length !== a.length) return false
     for (let i = 0; i < b.length; i++) {
-      if (!same(readJSONIndex(b, i), readJSONIndex(a, i), work)) return false
+      if (!same(readElement(b, i), readElement(a, i), work)) return false
     }
     return true
   }
@@ -596,13 +698,25 @@ function same (b: unknown, a: unknown, work: Budget): boolean {
     const bObj = b as Record<string, unknown>
     const aObj = a as Record<string, unknown>
     const bKeys = Object.keys(bObj)
-    const aSize = Object.keys(aObj).length
-    work.left -= aSize
-    if (work.left < 0 || bKeys.length !== aSize) return false
+    const aKeys = Object.keys(aObj)
+    work.left -= aKeys.length
+    if (work.left < 0) return false
+    if (
+      bKeys.length !== aKeys.length &&
+      !holdsUndefined(bObj, bKeys) && !holdsUndefined(aObj, aKeys)
+    ) return false
+    let n = 0
     for (const k of bKeys) {
-      if (!has(aObj, k) || !same(bObj[k], aObj[k], work)) return false
+      const v = bObj[k]
+      if (v === undefined) {
+        if (--work.skips >= 0) continue
+        work.left = -1
+        return false
+      }
+      if (!has(aObj, k) || !same(v, aObj[k], work)) return false
+      n++
     }
-    return true
+    return aKeys.length === n || countDefined(aObj, aKeys) === n
   }
   return deepEqualJSONType(b, a)
 }
@@ -833,11 +947,12 @@ export const REDACTION_NON_JSON_SAFE_SENTINEL = '[REDACTION_NON_JSON_SAFE]'
 // the current ancestor chain, so shared (DAG-shaped) references remain
 // allowed exactly as they are for `JSON.stringify`.
 //
-// Note the deliberate asymmetry with `readJSONIndex`, which reads a hole in
-// *contract state* as `null`: state is data the journal must record
-// faithfully, and `null` is its lossless JSON equivalent, whereas a hole in
-// a *redactor result* is a bug in caller code that is better surfaced
-// loudly through the sentinel than silently rewritten.
+// Note the deliberate asymmetry with `readElement`, which reads a hole (or
+// an `undefined` element) in *contract state* as `null`: state is data the
+// journal must record faithfully, and `null` is its lossless JSON
+// equivalent, whereas a hole in a *redactor result* is a bug in caller
+// code that is better surfaced loudly through the sentinel than silently
+// rewritten.
 //
 // This acceptance test and `normalizeToJSONSafe` below are deliberately
 // separate traversals (this one allocates nothing on the common path), so
@@ -1097,11 +1212,24 @@ function walkAndRedact (
     const fullPath = [...resolved, k]
     if (isLast) {
       const container = parent as Record<string, unknown>
-      const value = container[k]
-      const sourceValue = pass.sites
-        ? resolveAtSegments(source, fullPath)
-        : undefined
-      const original = sourceValue?.found ? sourceValue.value : value
+      // Read as JSON has it, like the diff (see `readElement`): a key
+      // holding `undefined` is absent, so there is nothing to redact (the
+      // projection keeps the `undefined`, which the diff reads as absent),
+      // and an element holding it is `null`. Otherwise the next event,
+      // which sees the state through a JSON round trip, would project a
+      // different value and record a change that never happened.
+      const isArr = Array.isArray(container)
+      if (!isArr && container[k] === undefined) continue
+      const value = isArr ? container[k] ?? null : container[k]
+      const sourceValue = pass.sites ? resolveAtSegments(source, fullPath) : undefined
+      // The same for the source: a key holding `undefined` counts as
+      // missing (so `original` is `value`, as for a key an earlier
+      // directive wrote), an element holding it as `null`.
+      let original = value
+      if (sourceValue?.found) {
+        if (sourceValue.value !== undefined) original = sourceValue.value
+        else if (isArr) original = null
+      }
       let replacement: unknown
       try {
         // The path is handed over as a disposable copy: redactors are
@@ -1135,7 +1263,7 @@ function walkAndRedact (
       // was not written must not be recorded either, or `sites` would
       // report a redaction that never happened.
       let written = true
-      if (Array.isArray(container)) {
+      if (isArr) {
         const idx = Number(k)
         written = Number.isInteger(idx) && idx >= 0 && idx < container.length
         if (written) container[idx] = replacement
@@ -1385,10 +1513,13 @@ export function hasHiddenChange (
 ): boolean {
   const visiblePaths = defaultDiff(before.replacement, after.replacement)
   if (visiblePaths.length === 0) {
-    // No visible change, so any change is hidden by definition. Compare the
-    // unredacted originals directly instead of diffing them into a throwaway
-    // patch (which would clone the hidden value on every call).
-    return !deepEqualJSONType(before.original, after.original)
+    // No visible change, so any change is hidden by definition. `jsonEqual`
+    // is false exactly when the diff of the unredacted originals is not
+    // empty, as it reads `undefined` as the diff does (`deepEqualJSONType`
+    // does not). Unlike a throwaway diff, which would walk, align and clone
+    // the whole hidden value on every call, it stops at the first difference,
+    // and compares key counts before values where no key holds `undefined`.
+    return !jsonEqual(before.original, after.original)
   }
   if (visiblePaths.some((p) => p.path === '')) return false
   // Keyed by op as well as path: a `remove` index addresses the
@@ -1432,7 +1563,9 @@ export function synthesizeRedactedChangeOps (
     // Absent before: the location is new, so the diff already emits an
     // `add` carrying the redacted value.
     if (before === undefined) continue
-    if (deepEqualJSONType(before.original, after.original)) continue
+    // As the diff reads them: originals that differ only by `undefined`
+    // hold no change.
+    if (jsonEqual(before.original, after.original)) continue
     // The change is already fully visible through the diff: the exact
     // location, or an ancestor replaced wholesale. O(pointer depth).
     if (coveredByPatch(idx, pointer)) continue
