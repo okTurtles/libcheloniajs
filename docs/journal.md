@@ -177,6 +177,72 @@ RFC-6902 doesn't define root-remove.
 RFC-6902 §4 requires appliers to ignore members it doesn't define, so
 the marker is safe to hand to any conformant JSON Patch library.
 
+#### How arrays are diffed
+
+Arrays are aligned by element, not compared index by index, so an
+element that only shifted is not rewritten:
+
+- **Alignment.** Elements equal on both sides are matched in order,
+  reading `undefined` as JSON does (see
+  [Supported state shape](#supported-state-shape)). A ring buffer that
+  drops its oldest entry and appends a new one records one `remove` and
+  one `add`; deleting or prepending an element records a single
+  operation. An element that moved past others (`a` when `[a, b, c]`
+  becomes `[b, c, a]`) is removed and added again.
+- **In-place replacement.** Between two matched elements, as many
+  elements on each side are diffed field by field with the ones whose
+  place they took, as with index-by-index diffing. An array that kept
+  its length is paired by position throughout when the alignment would
+  remove, add or diff more elements than that takes operations (one per
+  added or removed key and per other differing value, counted through
+  nested objects and arrays of one length); a tie keeps the alignment.
+  So `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records two `replace`s, and
+  a ring of 5 strings that dropped and appended 3 records 5 `replace`s
+  instead of 3 `remove`s and 3 `add`s. The rule leaves out a ring of
+  objects or arrays (changed at both ends, with every matched element
+  moved by the same number of places), whose elements it would each
+  diff with another one.
+- **Pairing next to removes and inserts.** Where the two sides of a
+  stretch between matches differ in length, changed elements are paired,
+  in order, with the most alike old ones and diffed field by field; the
+  others are removed or added. Two objects are alike when more than half
+  of their keys hold equal values, or alike ones; two arrays when at
+  least half of their elements match in order; any other two values
+  (e.g. two strings, or an object and a number) always are. So an object
+  that changed in half or more of its fields next to a removed or
+  inserted element is removed and added again, while strings and
+  numbers pair from the start of the stretch, not necessarily with the
+  value they replaced: `['a', 'b', 'c', 'd']` → `['B', 'c', 'd', 'e']`
+  records `remove /1`, `replace /0` (`'B'`) and `add /3` (`'e'`).
+- **Operation order.** Within each array, every `remove` comes first,
+  in descending order of its index in the before-array, followed by the
+  `add`s and nested operations in ascending order of their index in the
+  after-array, so every index is valid when the patch is applied in
+  order.
+- **Fallback to pairing by position.** Aligning and pairing are bounded
+  in work. Past the bound, elements are in practice paired by position,
+  as index-by-index diffing does, so elements that only shifted are
+  rewritten. That takes edits that are many on both sides, or large
+  elements next to an edit:
+  - Removing or inserting one run of adjacent elements never falls
+    back: dropping the 500 oldest entries of 1000 records 500 `remove`s.
+  - A ring buffer that dropped and appended *k* entries at once falls
+    back from *k* = 11 in a ring of 20, 17 in one of 100 and 46 in one
+    of 1000, however large its entries. The count is per side: a ring of
+    20 that drops 10 and appends 10 is still aligned. Rings of 11 or
+    fewer never fall back, though a ring of strings or numbers may be
+    paired by position by the in-place rule above.
+  - Removals or insertions spread through the array take more: about 30
+    in an array of 100, about 85 in one of 1000, never in one of 20.
+  - A reversed array falls back from 12 elements.
+  - Between two matches, many elements removed and others inserted in
+    one place are paired by position (e.g. 12 chat messages replaced by
+    11 others), and so are large elements: once they hold a few hundred
+    values each (an object of about 500 keys, an array of about 250
+    items), one removed element next to an edited neighbour is enough,
+    and the patch then rewrites every differing value (over 500
+    operations instead of 2 for objects of 520 keys).
+
 ### `chelonia/journal/reconstruct(contractID): unknown | undefined`
 
 Replays the journal from its most recent usable snapshot to recover the
@@ -228,6 +294,8 @@ You'll typically want to call this:
 - When `chelonia/journal/reconstruct` reports corruption.
 - On logout, before the next user signs in (or use `chelonia/reset`
   which clears state more broadly).
+- Once after upgrading from v2.2.0 or earlier, if `redactions` use
+  `shortHashRedactor` (see [Built-in redactors](#built-in-redactors)).
 
 ---
 
@@ -251,6 +319,17 @@ already-redacted view.
     bookkeeping, but don't rely on that),
   - Return a **JSON-safe** replacement: `null`, strings, booleans,
     finite numbers, and arrays / plain objects thereof.
+- `redact` is called only where JSON has a value: a key holding
+  `undefined` is skipped like a missing key, and an array element
+  holding `undefined` is passed as `null`, which `JSON.stringify` writes
+  in its place. So `redact` never receives `undefined`, and the next
+  event, which gets the state through a JSON round trip, projects the
+  same value. A container is passed as the state holds it, though, keys
+  holding `undefined` included: a redactor that lists them
+  (`Object.keys(v)`) makes the next event record a change, and one that
+  copies them (`{ ...v }`) returns a result holding `undefined`, which
+  is not JSON-safe (see below): the event that wrote the `undefined`
+  records the sentinel, and the next one removes it.
 
 Non-JSON-safe results (`undefined`, `BigInt`, symbols, functions,
 non-finite numbers, class instances, cycles, and holes in a sparse
@@ -284,9 +363,11 @@ is why values that do serialize but come back reshaped — a `Date`
 becomes a string, an array hole becomes `null`, an array's non-index
 key disappears — are rejected as well.
 
-Holes in contract state itself are treated differently: they are data
-rather than caller error, so the journal reads them as `null` (their
-exact JSON equivalent) instead of flagging them. See
+Holes and `undefined` in contract state itself are treated differently:
+they are data rather than caller error, so the journal's diff, and its
+redactions where a path ends on them, read them as their exact JSON
+equivalent (`null` for a hole or an `undefined` element, absent for a
+key holding `undefined`) instead of flagging them. See
 [Supported state shape](#supported-state-shape).
 
 Both kinds of misbehaviour (a throwing redactor and a non-JSON-safe
@@ -299,14 +380,36 @@ projection hit the same problem.
 
 ### Built-in redactors
 
-- **`shortHashRedactor(value)`** — returns the first 8 characters of
-  the base58btc blake2b-256 hash of `JSON.stringify(value)`. Good for
-  high-entropy values (emails, UUIDs, contract IDs). **Trivially
-  reversible for low-entropy values** (booleans, small ints, short
-  enums) — anyone with the journal and the contract schema can
-  precompute the mapping.
+- **`shortHashRedactor(value)`** — returns the last 8 characters of
+  the base58btc encoding of the blake2b-256 multihash (the digest
+  after a 4-byte prefix) of `JSON.stringify(value)`, so a change to
+  the value shows in the journal. The hash is unkeyed and 8
+  characters (about 47 bits) single out one value among trillions:
+  it hides only values nobody can guess. **Anyone with the journal
+  can confirm a guess** by hashing it. Low-entropy values (booleans,
+  small ints, short enums) fall to precomputation, and values from a
+  list or a small space to hashing the list: emails of known people
+  or from a leak, phone numbers, names, dates, numeric IDs, and
+  contract IDs, which `state.contracts` lists next to the journal.
+  Equal values also give equal outputs in every journal, which links
+  them across contracts and devices. Use it for values that are both
+  random and secret, such as tokens.
+- Up to v2.2.0 it returned the *first* 8 characters, which encode
+  the hash's fixed multihash prefix (`z2Drjgb` plus one character),
+  so it took only about 18 values: different values often shared an
+  output, and about one change in 18 to a hashed value showed only
+  as a marker. Journals recorded with it keep those values in their
+  snapshots and patches. After upgrading, a value that an event
+  changes or adds gets a new hash while the others keep their old
+  one, so the reconstructed state mixes old and new hashes until the
+  next snapshot (at most `snapshotInterval` events later), and
+  `chelonia/journal/get` returns old hashes until the window is
+  trimmed (within `2 * snapshotInterval` events). To avoid both, clear
+  these journals once with
+  [`chelonia/journal/clear`](#cheloniajournalclearcontractid-number)
+  after upgrading, which also drops their history.
 
-For low-entropy fields, use a constant sentinel:
+For values someone could guess, use a constant sentinel:
 
 ```js
 { path: 'profiles.*.role', redact: () => '[REDACTED]' }
@@ -321,7 +424,10 @@ recorder applies redactions, detects hidden changes and emits markers
 on its own.
 
 For structural cloning and JSON-shaped deep equality, import `cloneValue`
-and `deepEqualJSONType` from `turtledash`.
+and `deepEqualJSONType` from `turtledash`. Unlike `defaultDiff`,
+`deepEqualJSONType` tells `undefined` apart from its JSON form:
+`{ a: undefined }` and `{}` are unequal, and so are `[undefined]` and
+`[null]`, though the diff between them is empty.
 
 #### `applyRedactions(state, redactions, contractName, sites?)`
 
@@ -335,24 +441,29 @@ Pass a `RedactionSiteMap` (a plain `Map`) as `sites` to learn what was
 redacted where: each redacted leaf is recorded as its JSON Pointer
 mapped to `{ original, replacement }`. This is the only way to recover
 that information, because the returned projection deliberately keeps no
-trace of the originals.
+trace of the originals. A key holding `undefined` is not redacted, so it
+has no site, and an array element holding `undefined` is recorded with
+`original: null`.
 
 > `original` is a **live reference** into `state`, not a copy. Treat
 > the map as read-only and read it before `state` can change.
 
 #### `hasHiddenChange(before, after)`
 
-Takes two `RedactionSite`s for the *same* pointer (one from the
-before-projection's site map, one from the after-projection's) and
-returns `true` when some path of the diff between the two `original`s
-is not exactly reproduced by the diff between the two `replacement`s —
-the leaf case being "the underlying value changed while its redacted
-projection did not". Two consequences worth knowing: a change to a
-*visible sibling* alongside a hidden one still returns `true` (both
-diffs are non-empty but do not coincide), and a projection that changed
-wholesale at its root returns `false`. Note `synthesizeRedactedChangeOps`
-additionally suppresses markers the outer diff already covers, so
-`hasHiddenChange(...) === true` alone does not guarantee a marker.
+Takes two `RedactionSite`s for the *same* location (one from the
+before-projection's site map, one from the after-projection's; for an
+array element, the sites of the same element, even if it shifted to
+another index) and returns `true` when some operation (op and path)
+of the diff between the two `original`s is not exactly reproduced by
+the diff between the two `replacement`s — the leaf case being "the
+underlying value changed while its redacted projection did not". Two
+consequences worth knowing:
+a change to a *visible sibling* alongside a hidden one still returns
+`true` (both diffs are non-empty but do not coincide), and a projection
+that changed wholesale at its root returns `false`. Note
+`synthesizeRedactedChangeOps` additionally suppresses markers the outer
+diff already covers, so `hasHiddenChange(...) === true` alone does not
+guarantee a marker.
 
 #### `synthesizeRedactedChangeOps(patch, beforeSites, afterSites, redactedAfter)`
 
@@ -362,6 +473,18 @@ that the diff did not already cover (`redactedAfter` is the redacted
 after-projection, used to read the value each marker writes back over
 itself). This is what produces the markers described in [Changes behind
 a constant redactor](#changes-behind-a-constant-redactor).
+
+The array `remove` / `add` operations of `patch` tell where each
+surviving element came from, so every after-site is compared with the
+before-site of the same element; an element the patch removed and added
+again counts as new. This relies on the operation order
+`defaultDiff` emits (described under `chelonia/journal/get`): per array,
+every `remove` first, in descending order, then the `add`s in ascending
+order, and any operation inside one of its elements after the `remove`s,
+at the element's index in the after-array. An array whose `add` /
+`remove` operations follow another order, or use an index such as `-`,
+is compared index by index; nested operations that break the rule can
+give wrong markers.
 
 ### Changes behind a constant redactor
 
@@ -390,8 +513,10 @@ at that location, so replaying it is a no-op and
 
 Each event gets its own marker — three consecutive writes produce three
 patch entries with one marker each, and an event that leaves the value
-alone produces none. The journal does not grow beyond its normal
-cadence.
+alone produces none, even when it shifts the value to another array
+index (unless the diff [pairs that array by
+position](#how-arrays-are-diffed); see below). The journal does not grow
+beyond its normal cadence.
 
 Details worth knowing:
 
@@ -427,9 +552,22 @@ Details worth knowing:
   processing failure (`error`), a journal diff failure (`diffError`), and
   a journal redaction failure (`redactionError`). The last two are
   described under [Journal-side failures](#journal-side-failures).
-- Arrays are diffed by index, so removing an element shifts its
-  successors and a redacted element that merely moved can surface as a
-  marker.
+- Array elements are followed through the diff (see
+  [How arrays are diffed](#how-arrays-are-diffed)):
+  - An element that only shifted (because one before it was removed or
+    inserted) is tracked: it gets no marker, and a hidden change to it
+    is marked at its new index.
+  - An element the diff pairs by position (one replaced in place, e.g.
+    the last message deleted and a new one appended in the same event,
+    or any element of an array that fell back to pairing by position)
+    is compared with the one that held its index before, so a hidden
+    difference between the two is marked.
+  - An element the diff removes and adds again counts as new, so a
+    hidden change to it shows only as that `add`, without a marker.
+  - A redactor that makes distinct elements identical (e.g.
+    `messages.*` mapped to a constant) hides the move itself: the
+    projections cannot show the shift, so each index whose underlying
+    element changed gets a marker.
 - Set `markRedactedChanges: false` to opt out and get the minimal diff
   instead. You normally don't need to: the default is derived from the
   active patch pipeline (see below), so installing a custom `diff` /
@@ -650,22 +788,50 @@ Either:
 - Swap in a `structuredClone`-based `diff`/`applyPatch` override (see
   next section).
 
-Two JSON-shape details worth knowing:
+JSON-shape details worth knowing:
 
-- **Array holes read as `null`.** A sparse array (`[1, , 3]`) has no
-  JSON representation; `JSON.stringify` writes `null` in the hole. The
-  journal does the same when cloning, diffing and comparing state, so a
-  hole can never be mistaken for a missing index — which would
-  otherwise produce an insert/delete that shifts every later element and
-  leave `reconstruct` returning an array of the wrong length.
-- **Own keys explicitly set to `undefined` do not survive replay.** The
-  journal's clone keeps them faithfully (`{ a: undefined }` clones to
-  `{ a: undefined }`, so a same-session `chelonia/journal/get` snapshot
-  still has the key), but `defaultDiff` treats `undefined` as "absent"
-  — matching `JSON.stringify`, where `{ a: undefined }` serializes to
-  `{}` — so `reconstruct` never produces them. State that needs to
-  distinguish "absent" from "present but undefined" must supply a custom
-  `diff` / `applyPatch`.
+- **Array holes and `undefined` elements read as `null`.** A sparse
+  array (`[1, , 3]`) has no JSON representation; `JSON.stringify` writes
+  `null` in the hole, and for an `undefined` element too. `defaultDiff`
+  reads both as `null`, so neither can be mistaken for a missing index —
+  which would otherwise produce an insert/delete that shifts every later
+  element and leave `reconstruct` failing or returning an array of the
+  wrong length. A redactor gets `null` for them too (see
+  [Redactions](#redactions)).
+- **Own keys holding `undefined` read as absent.** `defaultDiff` treats
+  a key holding `undefined` as absent — matching `JSON.stringify`, where
+  `{ a: undefined }` serializes to `{}` — so adding or removing it while
+  it holds `undefined` records nothing, and setting it to `undefined`
+  records a `remove`. A redaction skips such a key (see
+  [Redactions](#redactions)). State that needs to distinguish "absent"
+  from "present but undefined" must supply a custom `diff` /
+  `applyPatch`.
+- **`undefined` lasts until the journal is reloaded from JSON.** The
+  journal's clone writes `null` for a hole but keeps `undefined`
+  (`{ a: undefined }` clones to `{ a: undefined }`, `[undefined]` to
+  `[undefined]`), so snapshots, `add` / `replace` values that contain it
+  and `chelonia/journal/get` hold it until then. Within the session,
+  `reconstruct` can therefore return `undefined` where a snapshot or an
+  operation's value captured it, even after the next event (which
+  Chelonia applies to a JSON copy of the state) dropped the key or
+  turned the element into `null`: that change records nothing. The
+  result still serializes to the same JSON as the redacted HEAD state,
+  and once the journal is reloaded from JSON, `reconstruct` never
+  produces `undefined`.
+- **`NaN` and `±Infinity` are compared as numbers.** `JSON.stringify`
+  writes `null` for them, but the diff does not read them as `null`.
+  So the event after one that wrote them, which Chelonia applies to a
+  JSON copy of the state, records a `replace` with `null` for each,
+  and array elements holding them match no element of that copy: a
+  ring of 5 such elements that drops one and appends one records 10
+  operations instead of 2.
+- **Functions and symbols are not supported.** `JSON.stringify` drops
+  them under a key and writes `null` for them in an array, as for
+  `undefined`, but the journal records them as values. Once the journal
+  is reloaded from JSON, an `add` or `replace` of one has lost its
+  `value`, and `reconstruct` fails until the next snapshot. Chelonia
+  processes every event on a JSON copy of the state, so they are gone
+  from contract state after the next event anyway.
 
 ---
 
@@ -695,7 +861,14 @@ defaults to `true` only while both `diff` and `applyPatch` are the
 built-ins: as soon as you install a custom pair the default flips to
 `false`, so no foreign pointer ops are appended to your patch format.
 Pass `markRedactedChanges: true` explicitly if your custom format also
-speaks RFC-6901 pointers and you want the markers back.
+speaks RFC-6901 pointers and you want the markers back. Markers then
+assume the operation order that `defaultDiff` emits (see
+`synthesizeRedactedChangeOps`): per array, the `remove`s first, in
+descending order, then the `add`s in ascending order, and operations
+inside its elements after its `remove`s, at after-array indices. Arrays
+whose `add` / `remove` operations follow another order are compared
+index by index; nested operations that break the rule can give wrong
+markers.
 
 To revert to the built-ins after a swap, pass them explicitly:
 

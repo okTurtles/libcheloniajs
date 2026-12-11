@@ -381,7 +381,8 @@ await sbp('chelonia/configure', {
     enabled: true,
     snapshotInterval: 25,
     redactions: [
-      // Hash members' email addresses (high-entropy — `shortHashRedactor` is safe here).
+      // Hash members' email addresses: a change shows, but anyone with the journal can
+      // confirm a guessed address (see journal.md, "Built-in redactors").
       { path: 'profiles.*.email', redact: shortHashRedactor },
       // Replace low-entropy enum-like values with a sentinel.
       { path: 'profiles.*.role', redact: () => '[REDACTED]' }
@@ -507,10 +508,12 @@ in the tab), see `chelonia/externalStateSetup` in
 - **Don't deep-merge with `null` on journal sub-fields.** Per-field
   `null` throws. To clear an array, pass `[]`. To reset the whole
   block, pass `journal: null`.
-- **`shortHashRedactor` is reversible for low-entropy values.** Use a
-  constant sentinel (`() => '[REDACTED]'`) for booleans, small ints,
-  short enums — anyone with the journal and the contract schema can
-  rainbow-table the hash.
+- **`shortHashRedactor` hides only values nobody can guess.** Its
+  output is an unkeyed hash, so anyone with the journal can confirm a
+  guess: booleans, small ints and short enums at once, and emails,
+  phone numbers, names, dates or contract IDs by hashing a list of
+  candidates. Use a constant sentinel (`() => '[REDACTED]'`) for
+  those.
 - **The journal travels with `state.contracts[contractID]._journal`.**
   Anything that serializes that subtree directly exposes the journal as
   well; project it out if needed. The built-in consumers don't:

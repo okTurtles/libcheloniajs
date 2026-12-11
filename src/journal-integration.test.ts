@@ -15,7 +15,13 @@ import { describe, it, before, beforeEach } from 'node:test'
 import './chelonia.js'
 import './db.js'
 import { ChelErrorJournalCorrupt } from './errors.js'
-import { REDACTION_NON_JSON_SAFE_SENTINEL, defaultApplyPatch, defaultDiff, defaultJournalConfig } from './journal.js'
+import {
+  REDACTION_NON_JSON_SAFE_SENTINEL,
+  defaultApplyPatch,
+  defaultDiff,
+  defaultJournalConfig,
+  shortHashRedactor
+} from './journal.js'
 import type { ChelContractState, ChelRootState, JournalConfig, JournalEntry, JournalPatch } from './types.js'
 
 type FakeMessage = {
@@ -427,6 +433,137 @@ describe('journal: integration via SBP selectors', () => {
     })
   })
 
+  it('reconstructs state holding undefined in arrays and under keys after a JSON reload', () => {
+    // JSON writes an `undefined` array element as `null` and drops a key
+    // holding `undefined`. Patches used to splice such elements in or out
+    // (shifting the array, so replay threw) and to add or remove such keys
+    // (an `add` without `value`, or a `remove` of a key the reloaded state
+    // lacks).
+    const cid = 'cid-undefined-in-state'
+    ensureContractMeta(cid)
+    const state = (list: unknown[], meta: Record<string, unknown>) =>
+      ({ _vm: { authorizedKeys: {} }, list, meta } as unknown as ChelContractState)
+    const s0 = state([0, 0, 0], { a: 1 })
+    const s1 = state([undefined, 0, 1], { a: 1, b: undefined })
+    const s2 = state([1, undefined, 1, undefined], { a: undefined })
+    record(cid, 'h0', 0, undefined, s0)
+    record(cid, 'h1', 1, s0, s1)
+    record(cid, 'h2', 2, s1, s2)
+    const expected = JSON.parse(JSON.stringify(s2))
+    assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
+    const persisted = JSON.parse(JSON.stringify(getEntries(cid))) as JournalEntry[]
+    const meta = rootState().contracts[cid] as unknown as {
+      _journal?: { entries: JournalEntry[] };
+    }
+    meta._journal = { entries: persisted }
+    assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
+  })
+
+  it('reconstructs from a snapshot holding undefined, in memory and after a JSON reload', () => {
+    // A snapshot keeps the `undefined` of the state it copies, and its JSON
+    // reload has `null` for such an element and no such key: the patches
+    // after it must apply to both. In memory, the `undefined` survives into
+    // the result, so that result is compared as JSON.
+    const cid = 'cid-undefined-in-snapshot'
+    ensureContractMeta(cid)
+    const json = (v: unknown): unknown => JSON.parse(JSON.stringify(v))
+    const state = (list: unknown[], meta: Record<string, unknown>) =>
+      ({ _vm: { authorizedKeys: {} }, list, meta } as unknown as ChelContractState)
+    const s0 = state([undefined, 0, undefined], { a: 1, b: undefined })
+    // As Chelonia builds the next state: from the JSON round trip of `s0`.
+    const s1 = state([null, 2, null], { a: 1 })
+    record(cid, 'h0', 0, undefined, s0)
+    record(cid, 'h1', 1, s0, s1)
+    assert.deepStrictEqual(getEntries(cid)!.map((e) => e.kind), ['snapshot', 'patch'])
+    const expected = json(s1)
+    assert.deepStrictEqual(json(sbp('chelonia/journal/reconstruct', cid)), expected)
+    const meta = rootState().contracts[cid] as unknown as {
+      _journal?: { entries: JournalEntry[] };
+    }
+    meta._journal = { entries: json(getEntries(cid)) as JournalEntry[] }
+    assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
+  })
+
+  it('records a redacted undefined on the event that writes it, not on the next one', async () => {
+    // Chelonia runs every event on a JSON round trip of the state, so an
+    // `undefined` that one event writes is gone (under a key) or `null` (in
+    // an array) in the next. Redaction read it as a value: the event that
+    // wrote it recorded a marker instead of the removal, or an `add` of a
+    // key JSON drops, and the next event, which changed nothing, recorded
+    // the change.
+    await sbp('chelonia/configure', {
+      journal: {
+        enabled: true,
+        snapshotInterval: 10,
+        contractIDs: [],
+        redactions: [
+          { path: 'sec.secret', redact: () => '[S]' },
+          { path: 'meta.*', redact: () => '[M]' },
+          { path: 'tags.*', redact: () => '[T]' },
+          { path: 'hashes.*', redact: shortHashRedactor }
+        ]
+      }
+    })
+    const cid = 'cid-redact-undefined-state'
+    ensureContractMeta(cid)
+    const json = (v: unknown) => JSON.parse(JSON.stringify(v)) as Record<string, unknown>
+    const state = (s: Record<string, unknown>) => s as unknown as ChelContractState
+    const s0 = state({
+      _vm: { authorizedKeys: {} },
+      sec: { secret: 'SECRET-1' },
+      meta: { a: 'SECRET-2' },
+      tags: ['SECRET-3', 'SECRET-4'],
+      hashes: ['SECRET-5', 'SECRET-6']
+    })
+    const s1 = state({
+      ...json(s0),
+      sec: { secret: undefined },
+      meta: { a: 'SECRET-2', b: undefined },
+      tags: [undefined, 'SECRET-4'],
+      hashes: [undefined, 'SECRET-6']
+    })
+    const s2 = state(json(s1))
+    const s3 = state({ ...json(s2), sec: { secret: 'SECRET-7' } })
+    record(cid, 'h0', 0, undefined, s0)
+    record(cid, 'h1', 1, s0, s1)
+    record(cid, 'h2', 2, s1, s2)
+    record(cid, 'h3', 3, s2, s3)
+    const patches = getEntries(cid)!.slice(1)
+      .map((e) => (e as Extract<JournalEntry, { kind: 'patch' }>).patch)
+    // The diff's operations as a set, since `sec` and `hashes` are keys of
+    // one object, whose order is unspecified; the markers follow them.
+    const split = (p: JournalPatch[]) => {
+      const first = p.findIndex((o) => o.redacted)
+      return [
+        new Set(p.filter((o) => !o.redacted).map((o) => JSON.stringify(o))),
+        first < 0 ? [] : p.slice(first)
+      ]
+    }
+    assert.deepStrictEqual(patches.map(split), [
+      [
+        { op: 'remove', path: '/sec/secret' },
+        { op: 'replace', path: '/hashes/0', value: shortHashRedactor(null) },
+        { op: 'replace', path: '/tags/0', value: '[T]', redacted: true }
+      ],
+      [],
+      [{ op: 'add', path: '/sec/secret', value: '[S]' }]
+    ].map((p) => split(p as JournalPatch[])))
+    assert.ok(!JSON.stringify(getEntries(cid)).includes('SECRET'))
+    const expected = {
+      _vm: { authorizedKeys: {} },
+      sec: { secret: '[S]' },
+      meta: { a: '[M]' },
+      tags: ['[T]', '[T]'],
+      hashes: [shortHashRedactor(null), shortHashRedactor('SECRET-6')]
+    }
+    assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
+    const meta = rootState().contracts[cid] as unknown as {
+      _journal?: { entries: JournalEntry[] };
+    }
+    meta._journal = { entries: JSON.parse(JSON.stringify(getEntries(cid))) }
+    assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
+  })
+
   it('records hidden changes when a leaf redaction precedes an overlapping ancestor', async () => {
     const cid = 'cid-redact-overlap'
     await recordKeyPair(cid, {
@@ -542,6 +679,57 @@ describe('journal: integration via SBP selectors', () => {
       sbp('chelonia/journal/reconstruct', cid),
       redactKeyData(states[4])
     )
+  })
+
+  it('records a ring-buffer shift as remove + add, marking only hidden edits', async () => {
+    // A chatroom keeps its last N messages: every new message pushes one
+    // and shifts the oldest out. Message text sits behind a constant
+    // redactor, so only a real edit of a surviving message is marked.
+    await sbp('chelonia/configure', {
+      journal: {
+        enabled: true,
+        snapshotInterval: 50,
+        contractIDs: [],
+        redactions: [{ path: 'messages.*.text', redact: () => '[REDACTED]' }]
+      }
+    })
+    const cid = 'cid-ring-buffer'
+    ensureContractMeta(cid)
+    const msg = (i: number) => ({ hash: `m${i}`, height: i, text: `secret ${i}` })
+    const ring = (start: number) => Array.from({ length: 4 }, (_, k) => msg(start + k))
+    const state = (messages: unknown[]) =>
+      ({ _vm: { authorizedKeys: {} }, messages } as unknown as ChelContractState)
+    const states = [state(ring(0)), state(ring(1)), state(ring(2))]
+    const edited = ring(3)
+    edited[0].text = 'secret edited'
+    states.push(state(edited))
+    record(cid, 'h0', 0, undefined, states[0])
+    for (let i = 1; i < states.length; i++) {
+      record(cid, `h${i}`, i, states[i - 1], states[i])
+    }
+    const patches = getEntries(cid)!
+      .filter((e): e is Extract<JournalEntry, { kind: 'patch' }> => e.kind === 'patch')
+      .map((e) => e.patch)
+    const redacted = (i: number) => ({ ...msg(i), text: '[REDACTED]' })
+    assert.deepStrictEqual(patches, [
+      [
+        { op: 'remove', path: '/messages/0' },
+        { op: 'add', path: '/messages/3', value: redacted(4) }
+      ],
+      [
+        { op: 'remove', path: '/messages/0' },
+        { op: 'add', path: '/messages/3', value: redacted(5) }
+      ],
+      [
+        { op: 'remove', path: '/messages/0' },
+        { op: 'add', path: '/messages/3', value: redacted(6) },
+        { op: 'replace', path: '/messages/0/text', value: '[REDACTED]', redacted: true }
+      ]
+    ])
+    assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), {
+      _vm: { authorizedKeys: {} },
+      messages: [3, 4, 5, 6].map(redacted)
+    })
   })
 
   it('does not duplicate markers when the redacted projection itself changes', async () => {
