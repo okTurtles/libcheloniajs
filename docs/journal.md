@@ -172,39 +172,74 @@ wraps `SPMessage.description()` in a `try`/`catch` and falls back to
 represented as `{ op: 'replace', path: '', value: null }` because
 RFC-6902 doesn't define root-remove.
 
-Arrays are aligned by element, not compared index by index. Elements
-equal on both sides are matched in order. Between two matches, elements
-replaced in place (as many on each side) are diffed field by field with
-the ones whose place they took, as with index-by-index diffing. Where
-elements were also removed or inserted, a changed element is paired with
-its old version and diffed field by field when the two are alike, and
-the other elements are removed or added. Two objects are alike when more
-than half of their keys hold equal values, or alike ones; two arrays
-when at least half of their elements match in order; any other two
-values (e.g. two strings, or an object and a number) are always paired.
-A ring buffer that drops its oldest entry and appends a new one thus
-records one `remove` and one `add`, and deleting or prepending an
-element records a single operation. An element that only shifted because
-others were removed or inserted is tracked, unless many elements
-(roughly a dozen or more) were removed or inserted at once, in which
-case the array is paired by position (see below). An element that moved
-past others (e.g. `a` when `[a, b, c]` becomes `[b, c, a]`), or that
-changed in half or more of its fields next to a removed or inserted
-element, is removed and added again. Within each array, every `remove`
-comes first, in descending order of its index in the before-array,
-followed by the `add`s and nested operations in ascending order of their
-index in the after-array, so every index is valid when the patch is
-applied in order. Alignments that would be very costly fall back to
-pairing elements by position, as index-by-index diffing does: e.g. a
-reversed array, one where every element changed, a ring buffer that
-dropped and appended roughly a dozen or more entries at once (more in
-long arrays: 11 in a ring of 20, 46 in one of 1000), or many large
-elements removed and inserted at once.
-
 `replace` operations may additionally carry `redacted: true` — see
 [Changes behind a constant redactor](#changes-behind-a-constant-redactor).
 RFC-6902 §4 requires appliers to ignore members it doesn't define, so
 the marker is safe to hand to any conformant JSON Patch library.
+
+#### How arrays are diffed
+
+Arrays are aligned by element, not compared index by index, so an
+element that only shifted is not rewritten:
+
+- **Alignment.** Elements equal on both sides are matched in order. A
+  ring buffer that drops its oldest entry and appends a new one records
+  one `remove` and one `add`; deleting or prepending an element records
+  a single operation. An element that moved past others (`a` when
+  `[a, b, c]` becomes `[b, c, a]`) is removed and added again.
+- **In-place replacement.** Between two matched elements, as many
+  elements on each side are diffed field by field with the ones whose
+  place they took, as with index-by-index diffing. An array that kept
+  its length is paired by position throughout when the alignment would
+  remove, add or diff more elements than that takes operations (one per
+  added or removed key and per other differing value, counted through
+  nested objects and arrays of one length); a tie keeps the alignment.
+  So `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records two `replace`s, and
+  a ring of 5 strings that dropped and appended 3 records 5 `replace`s
+  instead of 3 `remove`s and 3 `add`s. The rule leaves out a ring of
+  objects or arrays (changed at both ends, with every matched element
+  moved by the same number of places), whose elements it would each
+  diff with another one.
+- **Pairing next to removes and inserts.** Where the two sides of a
+  stretch between matches differ in length, changed elements are paired,
+  in order, with the most alike old ones and diffed field by field; the
+  others are removed or added. Two objects are alike when more than half
+  of their keys hold equal values, or alike ones; two arrays when at
+  least half of their elements match in order; any other two values
+  (e.g. two strings, or an object and a number) always are. So an object
+  that changed in half or more of its fields next to a removed or
+  inserted element is removed and added again, while strings and
+  numbers pair from the start of the stretch, not necessarily with the
+  value they replaced: `['a', 'b', 'c', 'd']` → `['B', 'c', 'd', 'e']`
+  records `remove /1`, `replace /0` (`'B'`) and `add /3` (`'e'`).
+- **Operation order.** Within each array, every `remove` comes first,
+  in descending order of its index in the before-array, followed by the
+  `add`s and nested operations in ascending order of their index in the
+  after-array, so every index is valid when the patch is applied in
+  order.
+- **Fallback to pairing by position.** Aligning and pairing are bounded
+  in work. Past the bound, elements are in practice paired by position,
+  as index-by-index diffing does, so elements that only shifted are
+  rewritten. That takes edits that are many on both sides, or large
+  elements next to an edit:
+  - Removing or inserting one run of adjacent elements never falls
+    back: dropping the 500 oldest entries of 1000 records 500 `remove`s.
+  - A ring buffer that dropped and appended *k* entries at once falls
+    back from *k* = 11 in a ring of 20, 17 in one of 100 and 46 in one
+    of 1000, however large its entries. The count is per side: a ring of
+    20 that drops 10 and appends 10 is still aligned. Rings of 11 or
+    fewer never fall back, though a ring of strings or numbers may be
+    paired by position by the in-place rule above.
+  - Removals or insertions spread through the array take more: about 30
+    in an array of 100, about 85 in one of 1000, never in one of 20.
+  - A reversed array falls back from 12 elements.
+  - Between two matches, many elements removed and others inserted in
+    one place are paired by position (e.g. 12 chat messages replaced by
+    11 others), and so are large elements: once they hold a few hundred
+    values each (an object of about 500 keys, an array of about 250
+    items), one removed element next to an edited neighbour is enough,
+    and the patch then rewrites every differing value (over 500
+    operations instead of 2 for objects of 520 keys).
 
 ### `chelonia/journal/reconstruct(contractID): unknown | undefined`
 
@@ -374,10 +409,11 @@ trace of the originals.
 Takes two `RedactionSite`s for the *same* location (one from the
 before-projection's site map, one from the after-projection's; for an
 array element, the sites of the same element, even if it shifted to
-another index) and returns `true` when some path of the diff between
-the two `original`s is not exactly reproduced by the diff between the
-two `replacement`s — the leaf case being "the underlying value changed
-while its redacted projection did not". Two consequences worth knowing:
+another index) and returns `true` when some operation (op and path)
+of the diff between the two `original`s is not exactly reproduced by
+the diff between the two `replacement`s — the leaf case being "the
+underlying value changed while its redacted projection did not". Two
+consequences worth knowing:
 a change to a *visible sibling* alongside a hidden one still returns
 `true` (both diffs are non-empty but do not coincide), and a projection
 that changed wholesale at its root returns `false`. Note
@@ -398,9 +434,13 @@ The array `remove` / `add` operations of `patch` tell where each
 surviving element came from, so every after-site is compared with the
 before-site of the same element; an element the patch removed and added
 again counts as new. This relies on the operation order
-`defaultDiff` emits (described under `chelonia/journal/get`); an array
-whose `add` / `remove` operations follow another order is compared
-index by index.
+`defaultDiff` emits (described under `chelonia/journal/get`): per array,
+every `remove` first, in descending order, then the `add`s in ascending
+order, and any operation inside one of its elements after the `remove`s,
+at the element's index in the after-array. An array whose `add` /
+`remove` operations follow another order, or use an index such as `-`,
+is compared index by index; nested operations that break the rule can
+give wrong markers.
 
 ### Changes behind a constant redactor
 
@@ -430,8 +470,9 @@ at that location, so replaying it is a no-op and
 Each event gets its own marker — three consecutive writes produce three
 patch entries with one marker each, and an event that leaves the value
 alone produces none, even when it shifts the value to another array
-index (unless the diff pairs that array by position; see below). The
-journal does not grow beyond its normal cadence.
+index (unless the diff [pairs that array by
+position](#how-arrays-are-diffed); see below). The journal does not grow
+beyond its normal cadence.
 
 Details worth knowing:
 
@@ -467,23 +508,22 @@ Details worth knowing:
   processing failure (`error`), a journal diff failure (`diffError`), and
   a journal redaction failure (`redactionError`). The last two are
   described under [Journal-side failures](#journal-side-failures).
-- An array element that only shifted (because one before it was removed
-  or inserted) is tracked: it gets no marker, and a hidden change to it
-  is marked at its new index. When many elements (roughly a dozen or
-  more) were removed or inserted at once, the diff pairs the array by
-  position instead (see `chelonia/journal/get`), so each element is
-  compared with whichever one held its index before, and a hidden
-  difference between the two is marked. An element that the diff removes
-  and adds again (one that moved past others, or changed in half or more
-  of its fields next to a removed or inserted element; see
-  `chelonia/journal/get`) counts as new, so a hidden change to it shows
-  only as that `add`, without a marker. An element replaced in place
-  (e.g. the last message deleted and a new one appended in the same
-  event) is diffed with the one it replaced, so a hidden difference
-  between the two is marked. A redactor that makes distinct elements
-  identical (e.g. `messages.*` mapped to a constant) hides the move
-  itself: the projections cannot show the shift, so each index whose
-  underlying element changed gets a marker.
+- Array elements are followed through the diff (see
+  [How arrays are diffed](#how-arrays-are-diffed)):
+  - An element that only shifted (because one before it was removed or
+    inserted) is tracked: it gets no marker, and a hidden change to it
+    is marked at its new index.
+  - An element the diff pairs by position (one replaced in place, e.g.
+    the last message deleted and a new one appended in the same event,
+    or any element of an array that fell back to pairing by position)
+    is compared with the one that held its index before, so a hidden
+    difference between the two is marked.
+  - An element the diff removes and adds again counts as new, so a
+    hidden change to it shows only as that `add`, without a marker.
+  - A redactor that makes distinct elements identical (e.g.
+    `messages.*` mapped to a constant) hides the move itself: the
+    projections cannot show the shift, so each index whose underlying
+    element changed gets a marker.
 - Set `markRedactedChanges: false` to opt out and get the minimal diff
   instead. You normally don't need to: the default is derived from the
   active patch pipeline (see below), so installing a custom `diff` /
@@ -750,10 +790,13 @@ built-ins: as soon as you install a custom pair the default flips to
 `false`, so no foreign pointer ops are appended to your patch format.
 Pass `markRedactedChanges: true` explicitly if your custom format also
 speaks RFC-6901 pointers and you want the markers back. Markers then
-assume the order of array `add` / `remove` operations that
-`defaultDiff` emits (see `synthesizeRedactedChangeOps`); arrays whose
-`add` / `remove` operations follow another order are compared index by
-index.
+assume the operation order that `defaultDiff` emits (see
+`synthesizeRedactedChangeOps`): per array, the `remove`s first, in
+descending order, then the `add`s in ascending order, and operations
+inside its elements after its `remove`s, at after-array indices. Arrays
+whose `add` / `remove` operations follow another order are compared
+index by index; nested operations that break the rule can give wrong
+markers.
 
 To revert to the built-ins after a swap, pass them explicitly:
 
