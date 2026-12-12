@@ -82,7 +82,7 @@ that needs the context).
 | `connectionOptions.*` | pubsub client `Options` | see `src/pubsub/index.ts` | Other pubsub client options (not `handlers`, `messageHandlers` or `subAuthorization`: Chelonia sets them), e.g. `pingTimeout` (`45000`; `0` disables), `opRetryInterval` (`2000`), `maxOpRetries` (`4`); [details](./debugging.md#pubsub-connection). |
 | `pubsubReconcileInterval` | `number` | `60000` | How often (ms) Chelonia subscribes the pubsub client again to contracts it lost (and unsubscribes it from those Chelonia isn't subscribed to). It also checks after every reconnection. |
 | `publishReceiptTimeout` | `number` | `5000` | How long (ms) to wait for a published event to come back over pubsub before syncing the contract. See [contracts.md](./contracts.md#making-sure-a-published-event-is-processed). |
-| `resetDrainTimeout` | `number` | `30000` | How long (ms) `chelonia/reset` waits for the contracts' queues before aborting the requests in flight, which then reject with an `AbortError`. See [contracts.md](./contracts.md#6-tear-down) and [`kv.md`](./kv.md#consumer-caveats). |
+| `resetDrainTimeout` | `number` | `30000` | How long (ms) `chelonia/reset` waits for the contracts' queues before aborting the requests in flight, which then reject with an `AbortError`. It still waits for queued work that never settles (e.g. a hung `chelonia/queueInvocation` function). See [contracts.md](./contracts.md#6-tear-down) and [`kv.md`](./kv.md#consumer-caveats). |
 | `fetch` | `typeof fetch` | global `fetch` | HTTP transport. Override in environments that need a custom fetch (e.g. service workers with credentials). |
 
 For `pubsubReconcileInterval`, `publishReceiptTimeout` and
@@ -413,8 +413,8 @@ sbp('chelonia/connect')
 await sbp('chelonia/configure', { journal: null })
 
 // 7. Tear everything down. `chelonia/reset` waits for pending publishes
-//    and post-sync ops to drain (for up to `resetDrainTimeout` ms),
-//    aborts in-flight outgoing messages,
+//    and post-sync ops to drain (aborting the requests in flight after
+//    `resetDrainTimeout` ms), aborts in-flight outgoing messages,
 //    clears `rootState.contracts` and `rootState.secretKeys`, drops all
 //    contract subscriptions, clears transient secret keys, and emits
 //    CHELONIA_RESET + CONTRACTS_MODIFIED. It does NOT close the pubsub

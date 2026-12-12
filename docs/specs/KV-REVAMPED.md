@@ -122,12 +122,23 @@ signing/encryption but the **shape** of the JSON is trusted.
    `chelonia/kv/queuedSet`, and `chelonia/kv/setFilter` remain available
    verbatim for advanced cases (binary blobs, ad-hoc keys, custom merge
    policies).
-6. **Backwards compatible.** Existing consumers keep working with no
-   runtime changes. The new API is additive at runtime, but two public
-   TypeScript signatures are intentionally widened: `chelonia/kv/set`
-   resolves to `{ etag: string | null }`, and `ChelKvOnConflictCallback`
-   may return `[JSONType, string | undefined]` or `false`. See
-   `docs/kv.md` for the direct-caller migration notes.
+6. **Backwards compatible API.** The selectors of §1.1 keep their
+   names and arguments, and two public TypeScript signatures are
+   intentionally widened: `chelonia/kv/set` resolves to
+   `{ etag: string | null }`, and `ChelKvOnConflictCallback` may
+   return `[JSONType, string | undefined]` or `false`. The selectors'
+   runtime behaviour changes, though, mostly with contract heights
+   (§3.4). A `409` no longer calls `onconflict` or counts against
+   `maxAttempts`: `chelonia/kv/set` re-signs, waiting up to
+   `heightWaitMs` at a time for the contract to catch up, or rejects
+   with a height error. Values that can't be verified reject with
+   height errors (`chelonia/kv/set` may first wait up to
+   `heightWaitMs` for the contract to catch up, and passes them to
+   `onconflict` only with `allowUnverifiedConflict`). Some other
+   errors change class, and a `maxAttempts` other than `null`,
+   `undefined` or a positive safe integer (e.g. `0` or `Infinity`)
+   now rejects up front. See `docs/kv.md` for the direct-caller
+   migration notes.
 7. **Framework-agnostic.** No dependency on Vuex, Redux, or any UI
    framework; the state mirror is just a path inside Chelonia's root
    state, surfaced via existing `EVENT_HANDLED`-style events.
@@ -261,6 +272,111 @@ throttle decision atomic with the read of the previous value (no TOCTOU
 gap between "is the throttle window open?" and "write the new
 value"), which the current external-throttle implementation cannot
 guarantee.
+
+### 3.4 Height stamps, verifiability and recovery
+
+Every KV value is signed together with its contract's height at write
+time (its *stamp*), and can only be verified once the local contract
+height reaches the stamp. The server answers a write stamped with
+anything but its current height with `409`, and one whose `if-match`
+doesn't match with `412` (body: the stored value). Usage guidance and
+the error table: [`docs/kv.md`](../kv.md#contract-heights).
+
+**Stamps.** A stamp is canonical when it is a safe non-negative
+integer, or a string holding exactly its decimal digits (no sign,
+exponent, leading zero or whitespace). Anything else, a missing stamp
+included, is *malformed*. This holds for every parse of an
+encrypted-or-unencrypted message, so a non-canonical stamp can't move
+a revoked key back inside its validity window.
+
+**Classification.** Every value the KV layer reads (GET, `412` body,
+pubsub frame) is classified before it is decoded:
+
+| Status | Condition | Read as |
+|---|---|---|
+| `absent` | `404`, or a `412` without a body whose recovery GET (if any, below) finds no value (`kv/set`'s GETs also take a `410`, which `kv/get` rejects) | no value |
+| `present` | stamp ≤ local height | the decoded value |
+| `ahead` | stamp > local height, or the contract isn't loaded | `ChelErrorKvHeightAhead` (`exact: true`, `requiredHeight` = stamp) |
+| `malformed` | stamp not canonical | `ChelErrorKvHeightMalformed`; never verifiable, only an overwrite fixes it |
+
+An `ahead` or `malformed` value is never treated as absent: no reducer,
+raw pubsub handler or `onconflict` (unless `allowUnverifiedConflict`)
+sees it, and it never settles a slot as `non-init`. `chelonia/kv/get`
+throws these errors and never waits or syncs.
+
+**Height notifications.** Every committed contract height wakes the
+KV layer's waiters, even when a later step of processing that event
+throws. A *passive wait* waits, up to a timeout, for incoming events
+to bring the contract to a height; it takes 0 ms while a pubsub client
+exists and its socket isn't open.
+
+**`chelonia/kv/set`** syncs the contract at most once per call, after a
+`409` (below). It rejects with a `TypeError` before
+any request for a `maxAttempts` that isn't a positive safe integer, a
+`heightWaitMs` that isn't finite and ≥ 0 (`null` = default for both),
+or `data === undefined` without `onconflict`. The caller's `signal`
+ends it at any request, wait or backoff (`chelonia/reset` after its
+drain, which waits for queued work such as the sync after a `409`)
+with `signal.reason` if it is an `Error`, or else an `AbortError`.
+
+| Response | Behaviour |
+|---|---|
+| `409` (stale stamp) | Sync if behind (below), wait up to `heightWaitMs` until the local height is ≥ max(posted stamp + 1, stored value's stamp), then re-sign the same data with the same `if-match` (from the second re-sign on, after a random 0.25-0.5 s delay). If the wait times out, or after 5 re-signs per call, `ChelErrorKvHeightAhead` (`exact: false`, `httpStatus: 409`). Never calls `onconflict`, doesn't count against `maxAttempts`. |
+| `412`, no `onconflict` | `ChelErrorKvMaxAttempts` at once: no wait, no extra GET, never a height error. |
+| `412`, attempts left | An `ahead` value gets one passive wait (`heightWaitMs`) and is reclassified: still `ahead` ⇒ `ChelErrorKvHeightAhead`, `malformed` ⇒ `ChelErrorKvHeightMalformed`. Otherwise a random 0-1.5 s backoff, then `onconflict`, with a `present` value decoded against the contract's state after the backoff (below). |
+| `412`, last attempt | Read without a wait: `ahead` / `malformed` ⇒ the height error (with this response's etag), else `ChelErrorKvMaxAttempts`. |
+
+**After a `409`.** The sync runs only for a contract Chelonia is
+subscribed to, and only if the local height is still below the
+required height. An abort ends the wait for the sync, not the sync; a
+failed sync is logged and the write goes on. The wait for the height
+first waits for a running sync of the contract to end, even with the
+socket closed; with `heightWaitMs: 0` it fails at once unless no sync
+is running and the height is already reached. When the `409` ends in
+`ChelErrorKvHeightAhead`, the local height may have reached
+`requiredHeight` (a sync was still running, or the re-signs ran out);
+the message says which.
+
+**During a resync.** A resync removes the contract's keys and height,
+and its replay rebuilds them in a new state object. Before each
+signature, and before decoding a `present` value for `onconflict` (a
+`412`'s after the backoff, or the fetch-first GET's), `kv/set` waits up
+to `heightWaitMs` for a running resync to end. If it doesn't, the value
+is reclassified against the state replayed so far (`ahead`, an
+unverifiable value, until the replay reaches its stamp; else
+`present`). A signature that the resync still blocks rejects with
+`ChelErrorKvHeightAhead` (`exact: false`, `requiredHeight`: the local
+height when the call began, 0 if it had none, `httpStatus: 0`), as does
+signing after a sync removed the contract's state during the call.
+Signing for a contract that isn't in local state for another reason
+(e.g. never loaded, or released), with no sync of it running, rejects
+with `ChelErrorKvUpdateInvalid` (`… is not in local state`). Not
+covered: a resync that starts while `onconflict` awaits, before it
+reads `currentData` (slot writes read it first).
+
+A value that can't be read (not JSON) ends the call at once with
+`ChelErrorKvMaxAttempts`, whatever the attempts left. The fetch-first
+GET (`data === undefined`) is read like a non-final `412`; so is the
+one GET per call that stands in for a `412` with neither body nor etag
+(with `onconflict`). If that recovery GET fails (any status but 2xx,
+`404` or `410`), a non-final `412` rejects with
+`ChelErrorUnexpectedHttpResponseCode` (`cause`: the GET's status)
+without calling `onconflict`. `onconflict` receives `currentStatus`,
+`currentValue` (only when `present`), `requiredHeight` (only when
+`ahead`) and a lazy `currentData` that throws for `ahead` /
+`malformed`. With `allowUnverifiedConflict: true` (for blind writers)
+no passive height wait runs (the backoff and `409` waits still do),
+`onconflict` also receives `ahead` / `malformed` values, and running
+out of attempts on one is a conflict. A conflict's `.cause`
+(`KvConflictCause`) describes the last `412` only (or a fetch-first
+GET it can't read): `{ currentStatus?, currentData? (present / absent),
+requiredHeight? (ahead), etag }`,
+only `etag` if the body can't be read, the recovery GET failed, or a
+`present` value's decode fails. Raw `kv/set`
+throws the internal `ChelErrorKvMaxAttempts`; the slot writes rethrow
+it as `ChelErrorKvConflict` (`isKvConflict` matches both). `clear` is a
+blind write (`allowUnverifiedConflict`): it never waits for the value
+and overwrites malformed ones.
 
 ---
 
@@ -449,7 +565,7 @@ sbp('chelonia/kv/update', {
 
 The factory is invoked **once** per `chelonia/kv/update` call,
 closing over the caller's `value`; the returned `(prev) => next`
-reducer is what gets re-run on `409`/`412` conflict retries. All the
+reducer is what gets re-run on `412` conflict retries. All the
 ordinary reducer rules from §3.3 apply unchanged — including
 returning `KV_NOOP` to gate writes (e.g. a slot that throttles a
 single timestamp can encode the 30-minute window inside its
@@ -626,7 +742,8 @@ same events; the only difference is who authors the reducer.
 | `ChelErrorKvSlotUnknown` | No slot is registered for the resolved `(contractType, key)`, or `contractID` isn't synced. |
 | `ChelErrorKvUpdateInvalid` | Neither `updater` nor `value` was provided; **or** both were provided; **or** `value` was provided but the slot has no `defaultUpdater`; **or** the reducer threw, or returned `null` / `undefined` (use `KV_NOOP` to abort a write explicitly). The first three cases reject synchronously before any network or mirror access; reducer-side faults reject after the reducer runs but before the network write. The original thrown value (if any) is preserved on `.cause`. |
 | `ChelErrorKvValidation` | The reducer's output failed `schema.parse`, or the server's `currentData` on a conflict retry failed `schema.parse`. The underlying issue is attached as `.cause`. |
-| `ChelErrorKvConflict` | All `maxAttempts` attempts hit a 409/412 and the reducer kept producing a new value (i.e. real contention, not malformed data). The last server `currentData` and `etag` are attached on `.cause` (the same convention the journal uses for `ChelErrorJournalCorrupt`). |
+| `ChelErrorKvConflict` | All `maxAttempts` attempts hit a `412` and the reducer kept producing a new value (i.e. real contention, not malformed data), or a `412` value couldn't be read (§3.4). `.cause` (`KvConflictCause`) describes the last `412` only (§3.4), with `currentData` as the slot reads it (left out if it fails `schema.parse`). |
+| `ChelErrorKvHeightAhead` / `ChelErrorKvHeightMalformed` | The server value can't be verified (§3.4): the contract didn't reach its height in time, or its stamp is malformed (`clear` overwrites it). |
 | `AbortError` | `signal` was aborted. Mirror is unchanged; no event fires. |
 | underlying network / HTTP errors | Propagated verbatim from `chelonia/kv/set` for non-409/412 failures (e.g. 5xx, offline). The mirror is not updated by the rejected call and `status` is **not** flipped to `'error'` (that state is reserved for *load* failures). If the server committed an ambiguous write before the failure surfaced, the later pubsub notification can still reconcile the mirror as a `reason: 'remote'` update. |
 
@@ -1025,7 +1142,7 @@ value is written to the wire raw (exactly as `data` is handled today).
    map** `kvLocalEchoCIDs` keyed by `${contractID}::${key}`. Each entry
    maps the CID to `{ expiry, fromConflict }`, where `expiry` is
    `now() + KV_ECHO_TTL_MS` (default **5 minutes**) and
-   `fromConflict` marks whether the write succeeded after a 409 / 412
+   `fromConflict` marks whether the write succeeded after a `412`
    conflict retry. The clock `now()` is `performance.now()` (monotonic),
    chosen over `Date.now()` so that a wall-clock/NTP step cannot
    prematurely expire a pending echo; the tradeoff is that a throttled
@@ -1102,7 +1219,8 @@ value is written to the wire raw (exactly as `data` is handled today).
 
 Existing low-level pubsub plumbing (`NOTIFICATION_TYPE.KV` dispatch in
 `src/chelonia.ts:1089`) keeps firing for anyone using the raw API —
-it just additionally feeds the slot machinery.
+it just additionally feeds the slot machinery. Frames whose value is
+`ahead` or `malformed` (§3.4) reach neither.
 
 ---
 
@@ -1690,7 +1808,7 @@ local writes all converge on the same mirror entry and fire one
 The functional behaviour is preserved: the per-contract event queue
 still serializes writes (provided by the library, no longer by
 `okTurtles.eventQueue/queueEvent` in user code), conflict retries
-still happen via `if-match` / `409` / `412`, and the pubsub
+still happen via `if-match` / `412`, and the pubsub
 notification still drives remote-update events. The consumer simply
 stops seeing any of it.
 
@@ -1767,8 +1885,11 @@ consumers don't have to.
 
 ## 10. Migration
 
-Backwards compatibility is total: nothing in §1.1 changes. The new
-API is layered on top.
+The selectors of §1.1 keep their arguments (§2 goal 6 lists the two
+widened types), but now report contract-height problems with their own
+errors and re-sign after a `409` instead of treating it as a conflict
+(§3.4; see the `docs/kv.md` migration notes). The new API is layered
+on top.
 
 Recommended migration path for a consumer:
 
@@ -1818,9 +1939,9 @@ support the slot layer: `chelonia/kv/set` now returns `{ etag }`,
 accepts a caller `signal`, an `onconflict` callback, and `maxAttempts`;
 `chelonia/kv/get` attaches `etag` (lazily, without forcing the `data`
 accessor); `chelonia/kv/queuedSet` forwards `signal` and returns
-`{ etag }`. `chelonia/kv/setFilter` is unchanged. These additions are
-backward-compatible: existing callers that ignore the return value and
-omit the new options behave as before.
+`{ etag }`. `chelonia/kv/setFilter` is unchanged. Existing callers can
+ignore the return value and omit the new options, but still see the
+runtime changes that §2 goal 6 lists.
 
 Add public types to `src/types.ts` (and re-export from `src/index.ts`):
 `KvUpdater<T>`, `KvUpdateCtx`, `KvLoadStatus`, and `KvSlotDefinition`
@@ -1908,7 +2029,7 @@ this.kvFilterDirty = new Set<string>()
 // The CID is the `x-cid` / `etag` value returned by the `kv/set`
 // response; the pubsub dispatcher reads the matching `cid` field off the
 // incoming KV frame and compares. `fromConflict` marks writes that
-// succeeded only after a 409 / 412 retry, so non-self frames can force
+// succeeded only after a 412 retry, so non-self frames can force
 // an authoritative read while their echo is still pending. A
 // `fromConflict` echo is suppressed WITHOUT deleting its entry (and
 // keeps `fromConflict` set), so an out-of-order competing frame
@@ -2116,9 +2237,8 @@ cleared *before* emit with `added: []` and a populated `removed` list.
    → event → `onUpdate`. The pubsub echo of this write carries the
    same CID in its `cid` field, so `_handleRemote` drops it (§4.9).
    On exhaustion of `maxAttempts`, reject with
-   `ChelErrorKvConflict` carrying the last seen `currentData` and
-   `etag` (`.cause` carries the conflict detail in the
-   `ChelErrorGenerator` convention used by `ChelErrorJournalCorrupt`).
+   `ChelErrorKvConflict`, whose `.cause` describes the last `412`
+   (§3.4).
    Propagate `AbortError` from `signal`. Non-409/412 HTTP errors
    propagate verbatim from `queuedSet` without flipping `status` to
    `'error'` (per §4.2 / §4.9: `'error'` is reserved for load/validation
@@ -2370,8 +2490,8 @@ Mirror the structure of `src/journal.test.ts`:
     `KV_ECHO_CID_MAX` evicts the earliest-expiry entry first (backstop
     path).
 19. `chelonia/kv/update` rejection taxonomy: a synthesised exhaustion
-    of `maxAttempts` rejects with `ChelErrorKvConflict` (with the
-    last `currentData` / `etag` attached on `.cause`); a synthesised
+    of `maxAttempts` rejects with `ChelErrorKvConflict` (`.cause`
+    describing the last `412`); a synthesised
     5xx rejects with the underlying error and leaves `status`
     unchanged; `signal.abort()` rejects with `AbortError` and the
     mirror is unchanged.
