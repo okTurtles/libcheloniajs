@@ -404,8 +404,11 @@ projection hit the same problem.
   one, so the reconstructed state mixes old and new hashes until the
   next snapshot (at most `snapshotInterval` events later), and
   `chelonia/journal/get` returns old hashes until the window is
-  trimmed (within `2 * snapshotInterval` events). To avoid both, clear
-  these journals once with
+  trimmed (within `2 * snapshotInterval` events). Snapshots flagged
+  `replayed: true` do not count: each is rebuilt from the window, so it
+  keeps the old hashes and delays both by another `snapshotInterval`
+  events (see [Journal-side failures](#journal-side-failures)).
+  To avoid both, clear these journals once with
   [`chelonia/journal/clear`](#cheloniajournalclearcontractid-number)
   after upgrading, which also drops their history.
 

@@ -363,6 +363,11 @@ describe('journal: defaultDiff array alignment', () => {
     return patch
   }
 
+  // Compared sorted, as the order within one object is unspecified (see
+  // `defaultDiff`), keeping repeated operations, which applying the patch
+  // misses for a `replace`. Applying it checks the order within an array.
+  const asMultiset = (p: unknown) => (p as JournalPatch[]).map((o) => JSON.stringify(o)).sort()
+
   it('encodes a ring-buffer shift of objects as remove + add', () => {
     assert.deepStrictEqual(assertRoundTrip({ messages: msgs(0, 5) }, { messages: msgs(1, 5) }), [
       { op: 'remove', path: '/messages/0' },
@@ -477,15 +482,21 @@ describe('journal: defaultDiff array alignment', () => {
     assert.deepStrictEqual(assertRoundTrip({ a: [{ v: 1 }] }, { a: [{ v: 2 }] }), [
       { op: 'replace', path: '/a/0/v', value: 2 }
     ])
-    assert.deepStrictEqual(assertRoundTrip([{ id: 'm0', text: 'a' }], [{ id: 'm1', text: 'b' }]), [
-      { op: 'replace', path: '/0/id', value: 'm1' },
-      { op: 'replace', path: '/0/text', value: 'b' }
-    ])
+    assert.deepStrictEqual(
+      asMultiset(assertRoundTrip([{ id: 'm0', text: 'a' }], [{ id: 'm1', text: 'b' }])),
+      asMultiset([
+        { op: 'replace', path: '/0/id', value: 'm1' },
+        { op: 'replace', path: '/0/text', value: 'b' }
+      ])
+    )
     const edited = { ...msg(1), text: 'edited', updatedDate: 5 }
-    assert.deepStrictEqual(assertRoundTrip([msg(0), msg(1)], [msg(0), edited]), [
-      { op: 'replace', path: '/1/text', value: 'edited' },
-      { op: 'add', path: '/1/updatedDate', value: 5 }
-    ])
+    assert.deepStrictEqual(
+      asMultiset(assertRoundTrip([msg(0), msg(1)], [msg(0), edited])),
+      asMultiset([
+        { op: 'replace', path: '/1/text', value: 'edited' },
+        { op: 'add', path: '/1/updatedDate', value: 5 }
+      ])
+    )
   })
 
   it('pairs an element whose nested array shifted with its old version', () => {
@@ -494,13 +505,13 @@ describe('journal: defaultDiff array alignment', () => {
     const room = (id: string, name: string, start: number) =>
       ({ id, name, messages: msgs(start, 20) })
     assert.deepStrictEqual(
-      assertRoundTrip([room('r0', 'x', 100), room('r1', 'a', 0)], [room('r1', 'b', 1)]),
-      [
+      asMultiset(assertRoundTrip([room('r0', 'x', 100), room('r1', 'a', 0)], [room('r1', 'b', 1)])),
+      asMultiset([
         { op: 'remove', path: '/0' },
         { op: 'replace', path: '/0/name', value: 'b' },
         { op: 'remove', path: '/0/messages/0' },
         { op: 'add', path: '/0/messages/19', value: msg(20) }
-      ]
+      ])
     )
     const hashes = (start: number) => msgs(start, 5).map((m) => m.hash)
     assert.deepStrictEqual(assertRoundTrip([['x'], hashes(0)], [hashes(1)]), [
@@ -616,7 +627,7 @@ describe('journal: defaultDiff array alignment', () => {
       assertRoundTrip([msg(0)], [...msgs(100, inserted), edited])
         .filter((p) => p.op === 'replace').map((p) => p.path)
     assert.deepStrictEqual(replaces(255), ['/255/text'])
-    assert.deepStrictEqual(replaces(256), ['/0/hash', '/0/height', '/0/from', '/0/text'])
+    assert.deepStrictEqual(replaces(256).sort(), ['/0/from', '/0/hash', '/0/height', '/0/text'])
   })
 
   it('keeps in-place edits in place in arrays of repeated values', () => {
@@ -668,10 +679,6 @@ describe('journal: defaultDiff array alignment', () => {
       r.text = text
       return r
     }
-    // Compared sorted, as the order within one object is unspecified (see
-    // `defaultDiff`), keeping repeated operations, which applying the patch
-    // misses for a `replace`. Applying it checks the order within an array.
-    const asMultiset = (p: unknown) => (p as JournalPatch[]).map((o) => JSON.stringify(o)).sort()
     const cases: Array<[unknown, unknown, JournalPatch[]]> = [
       // A ring that dropped one and appended one.
       [msgs(0, 5).map((m) => ({ ...m, unread: undefined })), msgs(1, 5), [
