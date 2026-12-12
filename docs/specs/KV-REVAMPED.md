@@ -122,13 +122,23 @@ signing/encryption but the **shape** of the JSON is trusted.
    `chelonia/kv/queuedSet`, and `chelonia/kv/setFilter` remain available
    verbatim for advanced cases (binary blobs, ad-hoc keys, custom merge
    policies).
-6. **Backwards compatible.** Existing consumers keep working with no
-   runtime changes. The new API is additive at runtime, but two public
-   TypeScript signatures are intentionally widened: `chelonia/kv/set`
-   resolves to `{ etag: string | null }`, and `ChelKvOnConflictCallback`
-   may return `[JSONType, string | undefined]` or `false`. Contract-height
-   handling (§3.4) also changes some errors of the raw selectors. See
-   `docs/kv.md` for the direct-caller migration notes.
+6. **Backwards compatible API.** The selectors of §1.1 keep their
+   names and arguments, and two public TypeScript signatures are
+   intentionally widened: `chelonia/kv/set` resolves to
+   `{ etag: string | null }`, and `ChelKvOnConflictCallback` may
+   return `[JSONType, string | undefined]` or `false`. The selectors'
+   runtime behaviour changes, though, mostly with contract heights
+   (§3.4). A `409` no longer calls `onconflict` or counts against
+   `maxAttempts`: `chelonia/kv/set` re-signs, waiting up to
+   `heightWaitMs` at a time for the contract to catch up, or rejects
+   with a height error. Values that can't be verified reject with
+   height errors (`chelonia/kv/set` may first wait up to
+   `heightWaitMs` for the contract to catch up, and passes them to
+   `onconflict` only with `allowUnverifiedConflict`). Some other
+   errors change class, and a `maxAttempts` other than `null`,
+   `undefined` or a positive safe integer (e.g. `0` or `Infinity`)
+   now rejects up front. See `docs/kv.md` for the direct-caller
+   migration notes.
 7. **Framework-agnostic.** No dependency on Vuex, Redux, or any UI
    framework; the state mirror is just a path inside Chelonia's root
    state, surfaced via existing `EVENT_HANDLED`-style events.
@@ -1929,9 +1939,9 @@ support the slot layer: `chelonia/kv/set` now returns `{ etag }`,
 accepts a caller `signal`, an `onconflict` callback, and `maxAttempts`;
 `chelonia/kv/get` attaches `etag` (lazily, without forcing the `data`
 accessor); `chelonia/kv/queuedSet` forwards `signal` and returns
-`{ etag }`. `chelonia/kv/setFilter` is unchanged. These additions are
-backward-compatible: existing callers that ignore the return value and
-omit the new options behave as before.
+`{ etag }`. `chelonia/kv/setFilter` is unchanged. Existing callers can
+ignore the return value and omit the new options, but still see the
+runtime changes that §2 goal 6 lists.
 
 Add public types to `src/types.ts` (and re-export from `src/index.ts`):
 `KvUpdater<T>`, `KvUpdateCtx`, `KvLoadStatus`, and `KvSlotDefinition`
