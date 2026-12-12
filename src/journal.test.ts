@@ -133,16 +133,16 @@ describe('journal: defaultDiff', () => {
     const before = { a: 1, b: { c: 2, d: 3 } }
     const after = { a: 1, b: { c: 9, e: 4 } }
     const patch = defaultDiff(before, after)
-    // Compared as a set: keys are independent, so the order of operations
+    // Compared sorted: keys are independent, so the order of operations
     // within one object is unspecified (a key that became `undefined` is
     // removed among the `add`s). Only the order within an array is fixed.
     assert.deepStrictEqual(
-      new Set(patch.map((p) => JSON.stringify(p))),
-      new Set([
+      patch.map((p) => JSON.stringify(p)).sort(),
+      [
         JSON.stringify({ op: 'replace', path: '/b/c', value: 9 }),
         JSON.stringify({ op: 'remove', path: '/b/d' }),
         JSON.stringify({ op: 'add', path: '/b/e', value: 4 })
-      ])
+      ].sort()
     )
   })
 
@@ -529,8 +529,9 @@ describe('journal: defaultDiff array alignment', () => {
     ])
     assert.strictEqual(assertRoundTrip([1, 1, 2, 1, 1], [1, 2, 1, 1, 1]).length, 2)
     const dup = (n: number) => ({ v: n % 2 })
-    const ring = Array.from({ length: 30 }, (_, i) => dup(i))
-    assert.strictEqual(assertRoundTrip(ring, [...ring.slice(1), dup(30)]).length, 2)
+    const ring = (start: number) => Array.from({ length: 30 }, (_, i) => dup(start + i))
+    const patch = assertRoundTrip(ring(0), ring(1))
+    assert.deepStrictEqual(patch.map((p) => p.op).sort(), ['add', 'remove'])
   })
 
   it('returns [] for equal arrays of distinct objects', () => {
@@ -667,9 +668,10 @@ describe('journal: defaultDiff array alignment', () => {
       r.text = text
       return r
     }
-    // Compared as sets, as the order within one object is unspecified (see
-    // `defaultDiff`). Applying the patch checks the order within an array.
-    const asSet = (p: unknown) => new Set((p as JournalPatch[]).map((o) => JSON.stringify(o)))
+    // Compared sorted, as the order within one object is unspecified (see
+    // `defaultDiff`), keeping repeated operations, which applying the patch
+    // misses for a `replace`. Applying it checks the order within an array.
+    const asMultiset = (p: unknown) => (p as JournalPatch[]).map((o) => JSON.stringify(o)).sort()
     const cases: Array<[unknown, unknown, JournalPatch[]]> = [
       // A ring that dropped one and appended one.
       [msgs(0, 5).map((m) => ({ ...m, unread: undefined })), msgs(1, 5), [
@@ -712,13 +714,17 @@ describe('journal: defaultDiff array alignment', () => {
     for (const [before, after, expected] of cases) {
       const label = `${show(before)} -> ${show(after)}`
       const patch = defaultDiff(before, after)
-      assert.deepStrictEqual(asSet(json(patch)), asSet(expected), label)
+      assert.deepStrictEqual(asMultiset(json(patch)), asMultiset(expected), label)
       assert.deepStrictEqual(
         defaultApplyPatch(json(before), json(patch) as JournalPatch[]),
         json(after),
         label
       )
-      assert.deepStrictEqual(asSet(defaultDiff(json(before), json(after))), asSet(expected), label)
+      assert.deepStrictEqual(
+        asMultiset(defaultDiff(json(before), json(after))),
+        asMultiset(expected),
+        label
+      )
     }
   })
 })

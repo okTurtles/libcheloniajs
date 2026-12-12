@@ -530,12 +530,12 @@ describe('journal: integration via SBP selectors', () => {
     record(cid, 'h3', 3, s2, s3)
     const patches = getEntries(cid)!.slice(1)
       .map((e) => (e as Extract<JournalEntry, { kind: 'patch' }>).patch)
-    // The diff's operations as a set, since `sec` and `hashes` are keys of
+    // The diff's operations sorted, since `sec` and `hashes` are keys of
     // one object, whose order is unspecified; the markers follow them.
     const split = (p: JournalPatch[]) => {
       const first = p.findIndex((o) => o.redacted)
       return [
-        new Set(p.filter((o) => !o.redacted).map((o) => JSON.stringify(o))),
+        p.filter((o) => !o.redacted).map((o) => JSON.stringify(o)).sort(),
         first < 0 ? [] : p.slice(first)
       ]
     }

@@ -821,10 +821,12 @@ JSON-shape details worth knowing:
 - **`NaN` and `±Infinity` are compared as numbers.** `JSON.stringify`
   writes `null` for them, but the diff does not read them as `null`.
   So the event after one that wrote them, which Chelonia applies to a
-  JSON copy of the state, records a `replace` with `null` for each,
-  and array elements holding them match no element of that copy: a
-  ring of 5 such elements that drops one and appends one records 10
-  operations instead of 2.
+  JSON copy of the state, records a change for each, usually a `replace`
+  with `null` or a `remove` and an `add` of the array element holding
+  it. Array elements holding them also match no element of that copy,
+  so an array of them that shifts is rewritten element by element:
+  dropping one of 1000 `{ id, score: NaN }` messages and appending one
+  records about 2000 operations instead of 2.
 - **Functions and symbols are not supported.** `JSON.stringify` drops
   them under a key and writes `null` for them in an array, as for
   `undefined`, but the journal records them as values. Once the journal
