@@ -289,11 +289,7 @@ describe('Slot writes and contract heights', () => {
   it("says when a conflict's value can't be read, rather than that attempts ran out", async () => {
     defineSlot({ key: 'names', defaultValue: [] })
     await activate()
-    const writes = [
-      ['update', () => updateWith('names', { maxAttempts: 5 })],
-      ['clear', () => clear('names', { maxAttempts: 5 })]
-    ] as const
-    for (const [op, write] of writes) {
+    for (const [op, write] of namesWrites(5)) {
       const posted = server.posts().length
       let etag = ''
       server.onPost = (key) => { server.onPost = undefined; etag = server.put(key, 'not json') }
