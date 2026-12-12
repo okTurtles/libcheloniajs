@@ -172,6 +172,27 @@ describe('findErrorCause', () => {
     )
     assert.strictEqual(findErrorCause(undefined, isKvConflict), undefined)
   })
+
+  it('stops on a cycle with any maxDepth, but not before checking every error', () => {
+    // `tail` errors, then a cycle of `loop` errors
+    for (let tail = 0; tail < 20; tail++) {
+      for (let loop = 1; loop < 20; loop++) {
+        const errors = Array.from({ length: tail + loop }, (_, i) => new Error(`${i}`))
+        errors.forEach((e, i) => { e.cause = errors[i + 1] ?? errors[tail] })
+        // A finite maxDepth first, so that a walk that doesn't stop fails instead of hanging.
+        // Brent's method makes fewer than 3 checks per error.
+        let checks = 0
+        const never = (e: unknown): e is never => { checks++; return false }
+        assert.strictEqual(findErrorCause(errors[0], never, 1e6), undefined)
+        assert.ok(checks < 3 * errors.length, `${tail} + ${loop} errors: ${checks} checks`)
+        assert.strictEqual(findErrorCause(errors[0], never, Infinity), undefined)
+        for (const target of errors) {
+          const isTarget = (e: unknown): e is Error => e === target
+          assert.strictEqual(findErrorCause(errors[0], isTarget, Infinity), target)
+        }
+      }
+    }
+  })
 })
 
 describe('package root', () => {

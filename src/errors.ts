@@ -104,14 +104,24 @@ export function kvHeightAheadCause (e: unknown): KvHeightAheadCause | undefined 
   return typeof cause === 'object' && cause !== null ? cause : undefined
 }
 
-// Walks `e` and its `.cause` chain; `maxDepth` counts the errors checked, `e` included.
+// Walks `e` and its `.cause` chain and stops on a cycle; `maxDepth` counts the errors checked,
+// `e` included.
 export function findErrorCause<T> (
   e: unknown,
   predicate: (e: unknown) => e is T,
   maxDepth = 8
 ): T | undefined {
+  // Brent's cycle detection: saves the error at depth 0, 1, 3, 7, 15..., and a cycle comes
+  // back to one of them
+  let saved: object | undefined
+  let next = 1
   for (let depth = 0; depth < maxDepth && typeof e === 'object' && e !== null; depth++) {
+    if (e === saved) return undefined
     if (predicate(e)) return e
+    if (depth + 1 === next) {
+      saved = e
+      next *= 2
+    }
     e = (e as { cause?: unknown }).cause
   }
   return undefined
