@@ -294,7 +294,7 @@ You'll typically want to call this:
 - When `chelonia/journal/reconstruct` reports corruption.
 - On logout, before the next user signs in (or use `chelonia/reset`
   which clears state more broadly).
-- Once after upgrading from v2.2.0 or earlier, if `redactions` use
+- Once after upgrading from v2.2.1 or earlier, if `redactions` use
   `shortHashRedactor` (see [Built-in redactors](#built-in-redactors)).
 
 ---
@@ -394,7 +394,7 @@ projection hit the same problem.
   Equal values also give equal outputs in every journal, which links
   them across contracts and devices. Use it for values that are both
   random and secret, such as tokens.
-- Up to v2.2.0 it returned the *first* 8 characters, which encode
+- Up to v2.2.1 it returned the *first* 8 characters, which encode
   the hash's fixed multihash prefix (`z2Drjgb` plus one character),
   so it took only about 18 values: different values often shared an
   output, and about one change in 18 to a hashed value showed only

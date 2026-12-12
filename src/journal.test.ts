@@ -2223,16 +2223,25 @@ describe('journal: synthesizeRedactedChangeOps', () => {
       const after = { messages: ring(1) }
       const beforeSites: RedactionSiteMap = new Map()
       const afterSites: RedactionSiteMap = new Map()
-      applyRedactions(before, textRedaction, 'test', beforeSites)
+      const redactedBefore = applyRedactions(before, textRedaction, 'test', beforeSites)
       const redactedAfter = applyRedactions(after, textRedaction, 'test', afterSites)
       const remove: JournalPatch = { op: 'remove', path: '/messages/0' }
       const add = (index: string): JournalPatch =>
         ({ op: 'add', path: `/messages/${index}`, value: { ...msg(6), text: '[R]' } })
       for (const [patch, marked] of [
         [[add('6'), remove], [1, 2, 3, 4, 5]],
-        [[remove, add('6'), add('5')], [1, 2, 3, 4]],
+        [
+          [
+            { op: 'remove', path: '/messages/4' },
+            remove,
+            add('4'),
+            { op: 'add', path: '/messages/3', value: { ...msg(4), text: '[R]' } }
+          ],
+          [1, 2, 5]
+        ],
         [[remove, add('-')], [1, 2, 3, 4, 5]]
       ] as Array<[JournalPatch[], number[]]>) {
+        assert.deepStrictEqual(defaultApplyPatch(redactedBefore, patch), redactedAfter)
         assert.deepStrictEqual(
           markersOf(synthesizeRedactedChangeOps(patch, beforeSites, afterSites, redactedAfter)),
           marked.map((i) => `/messages/${i}/text`)
