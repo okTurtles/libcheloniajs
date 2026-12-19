@@ -248,7 +248,14 @@ await sbp('chelonia/configure', {
     snapshotInterval: 50,
     contractIDs: [],      // empty = all contracts
     redactions: [
-      { path: 'profiles.*.email', redact: shortHashRedactor },
+      // Random, secret values (tokens): a hash tells the values apart without
+      // revealing them.
+      { path: 'invites.*.secret', redact: shortHashRedactor },
+      // Guessable values (emails, roles, …): a constant sentinel. A change still
+      // shows as a `redacted: true` marker.
+      { path: 'profiles.*.email', redact: () => '[REDACTED]' },
+      { path: 'profiles.*.role', redact: () => '[REDACTED]' },
+      // Values to hide entirely: a sentinel as well.
       { path: 'secrets.apiKey', redact: () => '[REDACTED]' }
     ],
     markRedactedChanges: true,
@@ -381,10 +388,12 @@ await sbp('chelonia/configure', {
     enabled: true,
     snapshotInterval: 25,
     redactions: [
-      // Hash members' email addresses: a change shows, but anyone with the journal can
-      // confirm a guessed address (see journal.md, "Built-in redactors").
-      { path: 'profiles.*.email', redact: shortHashRedactor },
-      // Replace low-entropy enum-like values with a sentinel.
+      // Random, secret values (tokens): a hash tells the values apart without
+      // revealing them.
+      { path: 'invites.*.secret', redact: shortHashRedactor },
+      // Guessable values (emails, roles, …): a constant sentinel. A change still
+      // shows as a `redacted: true` marker.
+      { path: 'profiles.*.email', redact: () => '[REDACTED]' },
       { path: 'profiles.*.role', redact: () => '[REDACTED]' }
     ],
     // `diff` / `applyPatch` are the built-ins; passed explicitly so
@@ -510,10 +519,10 @@ in the tab), see `chelonia/externalStateSetup` in
   block, pass `journal: null`.
 - **`shortHashRedactor` hides only values nobody can guess.** Its
   output is an unkeyed hash, so anyone with the journal can confirm a
-  guess: booleans, small ints and short enums at once, and emails,
-  phone numbers, names, dates or contract IDs by hashing a list of
-  candidates. Use a constant sentinel (`() => '[REDACTED]'`) for
-  those.
+  guess: booleans, small ints and short enums instantly, by
+  precomputation, and emails, phone numbers, names, dates or contract
+  IDs by hashing a list of candidates. Use a constant sentinel
+  (`() => '[REDACTED]'`) for those.
 - **The journal travels with `state.contracts[contractID]._journal`.**
   Anything that serializes that subtree directly exposes the journal as
   well; project it out if needed. The built-in consumers don't:

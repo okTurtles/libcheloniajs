@@ -260,12 +260,17 @@ export type JournalConfig = {
   // true). Otherwise only listed contractIDs are journaled.
   contractIDs?: string[];
   redactions?: JournalRedaction[];
-  // When true (the default), a change to a value whose redacted projection
-  // is constant is still recorded, as an identity `replace` carrying
-  // `redacted: true`. Without it such changes are invisible in the journal
-  // and indistinguishable from an event that did nothing. Set to false to
-  // emit only the minimal diff (e.g. when a custom `diff` / `applyPatch`
-  // pair does not use RFC-6901 pointers).
+  // Defaults to true only while `diff` and `applyPatch` are the built-ins
+  // (false otherwise); an explicit boolean always wins. When on, a change to
+  // a value whose redacted projection is constant is still recorded, as an
+  // identity `replace` carrying `redacted: true`; without it such a change
+  // is indistinguishable from an event that did nothing. With a custom
+  // `diff`, the markers assume `defaultDiff`'s operation order: per array,
+  // `remove`s first in descending index order, then `add`s ascending, with
+  // operations inside its elements after its `remove`s, at after-array
+  // indices. Arrays whose `add`s / `remove`s break it are compared index by
+  // index; nested operations that break it can give wrong or missing markers
+  // (see docs/journal.md, "How arrays are diffed").
   markRedactedChanges?: boolean;
   diff?: (before: unknown, after: unknown) => JournalPatch[];
   applyPatch?: (state: unknown, patches: JournalPatch[]) => unknown;

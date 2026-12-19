@@ -33,6 +33,15 @@ import {
   safeDefine
 } from 'turtledash'
 import { ChelErrorJournalCorrupt } from './errors.js'
+import {
+  type Budget,
+  alignedEqual,
+  definedKeys,
+  jsonEqual,
+  jsonEqualWithin,
+  readElement,
+  whileAligning
+} from './journal-equal.js'
 import type { SPMessage } from './SPMessage.js'
 import type {
   CheloniaContext,
@@ -98,22 +107,24 @@ export function parseDottedPath (path: string): string[] {
 // replaced in place (as many on each side) are diffed field by field by
 // position, and so is a whole same-length array when that takes fewer
 // operations than the alignment, unless it is a ring of objects or arrays
-// (see `diffArrays`). Elsewhere changed elements are paired in order with
-// the most alike old ones and diffed field by field, and the rest are
-// removed or added (see `pairGap`). An element that moved past others, or
-// changed in half or more of its fields next to a removed or inserted
-// element, is removed and added again. An element that only shifted is
-// tracked, unless the edits are many on both sides and spread out: the
-// LCS (see `LCS_BUDGET_PER_ELEMENT`) then gives up, and elements are in
-// practice paired by position as index-by-index diffing would pair them.
-// A single run of removed or inserted elements never falls back. The
-// pairing gives up on large elements (see `PAIRING_BUDGET_PER_VALUE`), so
-// an edited element of a few hundred values right after a removed one is
-// diffed with the removed one. Per array, every `remove` comes first, in
-// descending before-index order, then `add`s and nested operations in
-// ascending after-index order. So removes address the before-array and
-// every other operation the after-array, and each index is valid when
-// the patch is applied in order.
+// or lies in an element diffed both ways to make that choice for an array
+// holding it (see `diffArrays`). Elsewhere changed elements are paired in
+// order with the most alike old ones and diffed field by field, and the
+// rest are removed or added (see `pairGap`). An element that moved past
+// others, or changed in half or more of its fields next to a removed or
+// inserted element, is removed and added again. An element that only
+// shifted is tracked, unless the edits are many on both sides and spread
+// out: the LCS (see `LCS_BUDGET_PER_ELEMENT`) then gives up, and elements
+// are in practice paired by position as index-by-index diffing would pair
+// them. A single run of removed or inserted elements never falls back. The
+// pairing gives up on large elements each compared with several others
+// (see `PAIRING_BUDGET_PER_VALUE`), so two edited elements of a few
+// hundred values next to a removed one are diffed with the elements in
+// their places. Per array, every `remove` comes first, in descending
+// before-index order, then `add`s and nested operations in ascending
+// after-index order. So removes address the before-array and every other
+// operation the after-array, and each index is valid when the patch is
+// applied in order.
 // `synthesizeRedactedChangeOps` relies on this order.
 export function defaultDiff (before: unknown, after: unknown): JournalPatch[] {
   const patches: JournalPatch[] = []
@@ -218,95 +229,27 @@ const LCS_BUDGET_BASE = 256
 // gaps are paired by position.
 const GAP_PAIRING_LIMIT = 256
 // Work pairing a gap by similarity may spend: a flat allowance plus this
-// many units per value in the gap's after elements, which diffing or
-// adding them visits anyway. `pairWeight` charges a unit per value it
-// visits or compares, per key of every after-side object it reads and per
-// element of every pair of arrays it aligns. Past that the gap is paired
-// by position. A before-side key holding `undefined` is skipped without a
-// charge, as the JSON copy of that state has no such key, but only as
-// many times as the budget has units, so such keys cannot make pairing
-// slow either.
+// many units per value in the gap's elements, before and after, which
+// the projections have copied anyway. `pairWeight` charges a unit per
+// value it visits or compares, per key of every after-side object it
+// reads and per element of every pair of arrays it aligns. So an edited
+// object whose keys hold primitives is paired next to up to 255 removed
+// ones of its size however many keys they have, while large elements each
+// compared with several others (two edited objects next to a removed one,
+// an edited array of primitives next to two removed ones) are paired by
+// position once they hold a few dozen to about a thousand values,
+// depending on their shape, and so is an edited array of thousands of
+// primitives with a few dozen changes spread through it next to one
+// removed array (see docs/journal.md, "How arrays are diffed"). Values and
+// keys are counted as JSON has them: a key holding `undefined` is neither
+// counted, nor charged, nor read (see `definedKeys`), so a state and its
+// JSON copy are paired alike. The only work not charged is counting the
+// values and listing each object's keys, once per pairing. So pairing a
+// gap whose elements hold V values (keys holding `undefined` included)
+// takes time linear in V, and memory linear in V for the keys it listed,
+// until it returns.
 const PAIRING_BUDGET_PER_VALUE = 2
 const PAIRING_BUDGET_BASE = 1024
-
-// `left`: units of work left; `skips`: keys holding `undefined` that may
-// still be skipped without a charge (see `PAIRING_BUDGET_PER_VALUE`).
-type Budget = { left: number; skips: number }
-
-// An array element as JSON has it: a hole, or an element holding
-// `undefined`, reads as `null`, which `JSON.stringify` writes in its place.
-// Elements are read this way throughout: read as absent, such an element
-// would get an `add` or `remove`, which splices the array and shifts every
-// later element, or an `add` whose `value` is lost once persisted. Whole
-// elements are compared the same way (see `jsonEqual`). `arr[i]` is
-// `undefined` for a hole too, so `readJSONIndex`'s `in` check would only
-// cost time.
-function readElement (arr: unknown[], i: number): unknown {
-  return arr[i] ?? null
-}
-
-// Whether a key of `keys` holds `undefined` in `obj`.
-function holdsUndefined (obj: Record<string, unknown>, keys: string[]): boolean {
-  for (const k of keys) if (obj[k] === undefined) return true
-  return false
-}
-
-// Number of keys of `keys` that do not hold `undefined` in `obj`.
-function countDefined (obj: Record<string, unknown>, keys: string[]): number {
-  let n = 0
-  for (const k of keys) if (obj[k] !== undefined) n++
-  return n
-}
-
-// `deepEqualJSONType` reading `undefined` as `diffInto` does: a key holding
-// it counts as absent, an array element holding it reads as `null`. So it
-// is true exactly when `defaultDiff(b, a)` is empty. Arrays are aligned
-// with it, not with `deepEqualJSONType`: Chelonia records an event on a
-// JSON copy of the previous state, so after an event writes `undefined`
-// the next one's before-state still holds it and its after-state does not,
-// and elements that differ only by it would match nothing (each one then
-// diffed with a neighbour, or removed and added again).
-function jsonEqual (b: unknown, a: unknown): boolean {
-  if (b === a) return true
-  // Primitives first, and containers in a separate function, so that this
-  // stays small: aligning an array of primitives calls it for each pair it
-  // compares, and with the container checks inline that cost about 25%.
-  if (b === null || typeof b !== 'object') return deepEqualJSONType(b, a)
-  return jsonEqualContainer(b, a)
-}
-
-// `jsonEqual` when `b` is an object.
-function jsonEqualContainer (b: object, a: unknown): boolean {
-  if (Array.isArray(b)) {
-    if (!Array.isArray(a) || b.length !== a.length) return false
-    for (let i = 0; i < b.length; i++) {
-      if (!jsonEqual(readElement(b, i), readElement(a, i))) return false
-    }
-    return true
-  }
-  if (isPlainObject(b) && isPlainObject(a)) {
-    const bObj = b as Record<string, unknown>
-    const aObj = a as Record<string, unknown>
-    const bKeys = Object.keys(bObj)
-    const aKeys = Object.keys(aObj)
-    // Key counts tell objects apart at once only when no key holds `undefined`.
-    if (
-      bKeys.length !== aKeys.length &&
-      !holdsUndefined(bObj, bKeys) && !holdsUndefined(aObj, aKeys)
-    ) return false
-    let n = 0
-    for (const k of bKeys) {
-      const v = bObj[k]
-      if (v === undefined) continue
-      if (!has(aObj, k) || !jsonEqual(v, aObj[k])) return false
-      n++
-    }
-    // Every key of `b` not holding `undefined` is a key of `a` holding an
-    // equal value, so they are equal unless `a` has more such keys.
-    return aKeys.length === n || countDefined(aObj, aKeys) === n
-  }
-  return deepEqualJSONType(b, a)
-}
 
 function diffArrays (
   bArr: unknown[],
@@ -314,9 +257,9 @@ function diffArrays (
   segments: string[],
   out: JournalPatch[]
 ): void {
-  const [start, suffix, matches] = alignArrays(
-    bArr, aArr, jsonEqual, LCS_BUDGET_PER_ELEMENT, LCS_BUDGET_BASE, true
-  )
+  const [start, suffix, matches] = whileAligning(() => alignArrays(
+    bArr, aArr, alignedEqual, LCS_BUDGET_PER_ELEMENT, LCS_BUDGET_BASE, true
+  ))
   // Before indices to remove, ascending, and `[afterIndex, beforeIndex]`
   // pairs for every after element that needs an operation, ascending, with
   // `beforeIndex` -1 for an `add`.
@@ -334,39 +277,29 @@ function diffArrays (
   pairGap(bArr, i, bArr.length - suffix, aArr, j, aArr.length - suffix, removes, steps)
   // An array that kept its length may have been edited in place, and the
   // alignment can match an edited element with an equal neighbour, turning
-  // each edit into a remove and an add. So it is paired by position when
-  // that takes fewer operations than the alignment touches elements (ties
-  // keep the alignment), counting `minDiffOps`, nested fields included, at
-  // each position the LCS did not match in place. Not for a ring of
-  // objects or arrays, changed at both ends with every match at one
-  // nonzero offset: the whole array shifted, and pairing by position would
-  // diff each element with another one (rewriting its id and nested
-  // fields, and marking its redacted ones) where the alignment tracks it.
+  // each edit into a remove and an add. So it is paired by position instead
+  // when that gives a patch with fewer operations than the alignment's,
+  // ties keeping the alignment: `decideInPlace` builds both and keeps the
+  // shorter. Not inside either patch it builds (see `candidates`): there an
+  // array that kept its length keeps the alignment's patch, as one of
+  // another length does. Nor for a ring of objects or arrays, changed at
+  // both ends with every match at one nonzero offset: the whole array
+  // shifted, and pairing by position would diff each element with another
+  // one (rewriting its id and nested fields, and marking its redacted ones)
+  // where the alignment tracks it.
   // A shifted-looking stretch between unchanged ends is left to the rule:
   // in-place edits of repeated values often align that way.
-  if (matches && matches.length > 0 && bArr.length === aArr.length) {
+  if (matches && matches.length > 0 && bArr.length === aArr.length && !candidates.has(out)) {
     const offset = matches[0] - matches[1]
-    const moved = readElement(aArr, matches[1])
+    const last = readElement(aArr, matches[1])
     let shifted = offset !== 0 && start === 0 && suffix === 0 &&
-      typeof moved === 'object' && moved !== null
+      typeof last === 'object' && last !== null
     for (let p = 2; shifted && p < matches.length; p += 2) {
       shifted = matches[p] - matches[p + 1] === offset
     }
     if (!shifted) {
-      const aligned = removes.length + steps.length / 2
-      const end = bArr.length - suffix
-      let inPlace = 0
-      // `matches` descends, so `q` walks it backwards as `k` grows.
-      for (let k = start, q = matches.length - 2; k < end && inPlace < aligned; k++) {
-        while (q >= 0 && matches[q] < k) q -= 2
-        if (q >= 0 && matches[q] === k && matches[q + 1] === k) continue
-        inPlace += minDiffOps(readElement(bArr, k), readElement(aArr, k), aligned - inPlace)
-      }
-      if (inPlace < aligned) {
-        removes.length = 0
-        steps.length = 0
-        pairGap(bArr, start, end, aArr, start, end, removes, steps)
-      }
+      decideInPlace(bArr, aArr, segments, out, start, suffix, matches, removes, steps)
+      return
     }
   }
   for (let p = removes.length - 1; p >= 0; p--) {
@@ -387,35 +320,103 @@ function diffArrays (
   }
 }
 
-// Operations `diffInto` emits to turn `b` into `a` when arrays inside them
-// are diffed by position, counted until they reach `limit`: none if they
-// are equal; for two plain objects, one per key they do not share (a key
-// holding `undefined` counts as absent, as in `diffInto`) plus those for
-// the values under each shared key; for two arrays of one length, those
-// for the elements at each index; otherwise one. That is a lower bound,
-// except for two arrays whose elements shifted, which `diffArrays` aligns
-// in fewer operations.
-function minDiffOps (b: unknown, a: unknown, limit: number): number {
-  if (b === a) return 0
-  if (Array.isArray(b) && Array.isArray(a) && b.length === a.length) {
-    let n = 0
-    for (let i = 0; i < b.length && n < limit; i++) {
-      n += minDiffOps(readElement(b, i), readElement(a, i), limit - n)
+// The two patches `decideInPlace` builds to compare them. Arrays diffed
+// into one are not decided (see `diffArrays`), so the comparison never
+// nests: whatever the depth, a value is diffed at most twice (see
+// `decideInPlace`).
+const candidates = new WeakSet<JournalPatch[]>()
+
+// Diffs an array that kept its length (see `diffArrays`) with whichever of
+// the alignment's patch and the positional one has fewer operations, the
+// alignment on a tie. Both are counted as recorded, nested operations
+// included, except for the elements the alignment diffs at their own
+// index: those are diffed alike either way, so they are left out of both
+// and diffed once the choice is made, into `out`, where the arrays in them
+// are decided in turn. The rest of the alignment's patch is built first,
+// then the positional one, stopping as soon as it is as long. Both are
+// built into `candidates`, where arrays nested in the elements keep the
+// alignment's patch even when pairing them by position would take fewer
+// operations. Work: each element is diffed at most twice (once in each
+// patch, or once at its own index), and as nothing inside the two patches
+// is decided, a value nested in it is diffed no more often. So whatever
+// the depth, a value at a given place in the state is passed to
+// `diffInto` at most twice, and the rule's own bookkeeping is linear in
+// the array's length.
+function decideInPlace (
+  bArr: unknown[],
+  aArr: unknown[],
+  segments: string[],
+  out: JournalPatch[],
+  start: number,
+  suffix: number,
+  matches: number[],
+  removes: number[],
+  steps: number[]
+): void {
+  // Indices the alignment diffs in place.
+  const both = new Uint8Array(bArr.length)
+  // The operations of the pairs the alignment diffs across indices, those
+  // of the one at `steps[p]` from `cross[crossFrom[p / 2]]` on.
+  const cross: JournalPatch[] = []
+  candidates.add(cross)
+  const crossFrom = new Int32Array(steps.length / 2 + 1)
+  let aligned = removes.length
+  for (let p = 0; p < steps.length; p += 2) {
+    crossFrom[p / 2] = cross.length
+    const ai = steps[p]
+    const bi = steps[p + 1]
+    if (ai === bi) {
+      both[ai] = 1
+    } else if (bi < 0) {
+      aligned++
+    } else {
+      diffInto(readElement(bArr, bi), readElement(aArr, ai), [...segments, String(ai)], cross)
     }
-    return n
   }
-  if (!isPlainObject(b) || !isPlainObject(a)) return deepEqualJSONType(b, a) ? 0 : 1
-  const bObj = b as Record<string, unknown>
-  const aObj = a as Record<string, unknown>
-  let n = 0
-  for (const k of Object.keys(bObj)) {
-    if (n >= limit) return n
-    n += minDiffOps(bObj[k], has(aObj, k) ? aObj[k] : undefined, limit - n)
+  crossFrom[steps.length / 2] = cross.length
+  aligned += cross.length
+  const end = bArr.length - suffix
+  // The operations at index `k`, other than those `both` defers, from
+  // `placed[placedFrom[k - start]]` on.
+  const placed: JournalPatch[] = []
+  candidates.add(placed)
+  const placedFrom = new Int32Array(end - start + 1)
+  let k = start
+  // `matches` descends, so `q` walks it backwards as `k` grows.
+  for (let q = matches.length - 2; k < end && placed.length < aligned; k++) {
+    placedFrom[k - start] = placed.length
+    while (q >= 0 && matches[q] < k) q -= 2
+    if ((q >= 0 && matches[q] === k && matches[q + 1] === k) || both[k]) continue
+    diffInto(readElement(bArr, k), readElement(aArr, k), [...segments, String(k)], placed)
   }
-  for (const k of Object.keys(aObj)) {
-    if (!has(bObj, k) && aObj[k] !== undefined) n++
+  if (k === end && placed.length < aligned) {
+    placedFrom[end - start] = placed.length
+    for (k = start; k < end; k++) {
+      if (both[k]) {
+        diffInto(readElement(bArr, k), readElement(aArr, k), [...segments, String(k)], out)
+      }
+      for (let o = placedFrom[k - start]; o < placedFrom[k - start + 1]; o++) out.push(placed[o])
+    }
+    return
   }
-  return n
+  for (let p = removes.length - 1; p >= 0; p--) {
+    out.push({ op: 'remove', path: segmentsToPointer([...segments, String(removes[p])]) })
+  }
+  for (let p = 0; p < steps.length; p += 2) {
+    const ai = steps[p]
+    const bi = steps[p + 1]
+    if (bi < 0) {
+      out.push({
+        op: 'add',
+        path: segmentsToPointer([...segments, String(ai)]),
+        value: cloneValue(readElement(aArr, ai))
+      })
+    } else if (ai === bi) {
+      diffInto(readElement(bArr, bi), readElement(aArr, ai), [...segments, String(ai)], out)
+    } else {
+      for (let o = crossFrom[p / 2]; o < crossFrom[p / 2 + 1]; o++) out.push(cross[o])
+    }
+  }
 }
 
 // Elements of `bArr` and `aArr` matched in order under `equal`: the
@@ -590,11 +591,13 @@ function pairBySimilarity (
   ga: number,
   pairedWith: Int32Array
 ): boolean {
-  const work = { left: PAIRING_BUDGET_BASE, skips: 0 }
+  const work: Budget = { left: PAIRING_BUDGET_BASE, keys: new Map() }
   for (let c = 0; c < ga; c++) {
     work.left += PAIRING_BUDGET_PER_VALUE * countValues(readElement(aArr, aLo + c))
   }
-  work.skips = work.left
+  for (let r = 0; r < gb; r++) {
+    work.left += PAIRING_BUDGET_PER_VALUE * countValues(readElement(bArr, bLo + r))
+  }
   // best[r * cols + c]: highest total weight pairing bArr[bLo + r..] with
   // aArr[aLo + c..]. Weight-0 pairs, which must not be paired, cannot
   // raise it (best never grows with r or c); the walk skips them.
@@ -647,82 +650,39 @@ function pairWeight (b: unknown, a: unknown, work: Budget): number {
     // Aligning may step over every element of both, comparing few.
     work.left -= b.length + a.length
     if (work.left < 0) return 0
-    const [start, suffix, matches] = alignArrays(b, a, (x, y) => same(x, y, work), 1, 16)
+    const [start, suffix, matches] = alignArrays(b, a, (x, y) => jsonEqualWithin(x, y, work), 1, 16)
     n = start + suffix + (matches ? matches.length / 2 : 0)
     return 2 * n >= Math.max(b.length, a.length) ? 1 + n : 0
   }
   if (!isPlainObject(b) || !isPlainObject(a)) return 1
   const bObj = b as Record<string, unknown>
   const aObj = a as Record<string, unknown>
-  const bKeys = Object.keys(bObj)
-  const aKeys = Object.keys(aObj)
+  // `definedKeys` leaves out the keys holding `undefined`, which count as
+  // absent, as in `diffInto`: such a key is neither in the size nor an
+  // entry the two have in common (where only `a`'s holds it,
+  // `deepEqualJSONType` tells them apart). Nor is it charged, on either
+  // side (see `PAIRING_BUDGET_PER_VALUE`): charged, it made large elements
+  // next to a removed one pair by position where the state's JSON copy
+  // pairs them.
+  const bKeys = definedKeys(bObj, work)
+  const aKeys = definedKeys(aObj, work)
   work.left -= aKeys.length
-  // A key holding `undefined` counts as absent, as in `diffInto`: it is
-  // neither in the size nor an entry the two have in common. Nor is it
-  // charged (see `PAIRING_BUDGET_PER_VALUE`): charged, it made large
-  // elements next to a removed one pair by position where the state's JSON
-  // copy pairs them.
-  let bSize = 0
   for (const k of bKeys) {
-    const bv = bObj[k]
-    if (bv === undefined) {
-      if (--work.skips >= 0) continue
-      work.left = -1
-      return 0
-    }
     if (--work.left < 0) return 0
-    bSize++
     if (!has(aObj, k)) continue
+    const bv = bObj[k]
     const av = aObj[k]
     const nested = Array.isArray(bv) ? Array.isArray(av) : isPlainObject(bv) && isPlainObject(av)
     // Otherwise not two containers of one kind: `deepEqualJSONType` is quick.
     if (nested ? pairWeight(bv, av, work) > 0 : deepEqualJSONType(bv, av)) n++
   }
-  const size = Math.max(bSize, countDefined(aObj, aKeys))
+  const size = Math.max(bKeys.length, aKeys.length)
   return 2 * n > size || size === 0 ? 1 + n : 0
 }
 
-// `jsonEqual`, charging `work` a unit per value visited and per key of
-// each after-side object, and false once `work` is spent.
-function same (b: unknown, a: unknown, work: Budget): boolean {
-  if (--work.left < 0) return false
-  if (b === a) return true
-  if (Array.isArray(b) && Array.isArray(a)) {
-    if (b.length !== a.length) return false
-    for (let i = 0; i < b.length; i++) {
-      if (!same(readElement(b, i), readElement(a, i), work)) return false
-    }
-    return true
-  }
-  if (isPlainObject(b) && isPlainObject(a)) {
-    const bObj = b as Record<string, unknown>
-    const aObj = a as Record<string, unknown>
-    const bKeys = Object.keys(bObj)
-    const aKeys = Object.keys(aObj)
-    work.left -= aKeys.length
-    if (work.left < 0) return false
-    if (
-      bKeys.length !== aKeys.length &&
-      !holdsUndefined(bObj, bKeys) && !holdsUndefined(aObj, aKeys)
-    ) return false
-    let n = 0
-    for (const k of bKeys) {
-      const v = bObj[k]
-      if (v === undefined) {
-        if (--work.skips >= 0) continue
-        work.left = -1
-        return false
-      }
-      if (!has(aObj, k) || !same(v, aObj[k], work)) return false
-      n++
-    }
-    return aKeys.length === n || countDefined(aObj, aKeys) === n
-  }
-  return deepEqualJSONType(b, a)
-}
-
-// Number of values in `v`: itself, plus those in its elements or
-// properties.
+// Number of values in `v` as JSON has them: itself, plus those in its
+// elements or properties, but not those under a key holding `undefined`,
+// which `JSON.stringify` drops (an element holding it is one, a `null`).
 function countValues (v: unknown): number {
   let n = 1
   if (Array.isArray(v)) {
@@ -736,6 +696,7 @@ function countValues (v: unknown): number {
     const obj = v as Record<string, unknown>
     for (const k of Object.keys(obj)) {
       const x = obj[k]
+      if (x === undefined) continue
       n += x !== null && typeof x === 'object' ? countValues(x) : 1
     }
   }
@@ -1400,17 +1361,8 @@ function coveredByPatch (idx: CoverageIndex, pointer: string): boolean {
   return false
 }
 
-// Where each element of every array the patch reshaped came from, keyed by
-// the array's pointer: for each after-index, the before-index of the same
-// element, or -1 if the patch added it. Built from the array's `remove`s
-// and `add`s, in the order `defaultDiff` emits them: every remove first,
-// descending, then adds ascending, and operations inside an element after
-// the removes, at its after-array index (keys are compared with
-// after-site pointers). Arrays whose `add`s and `remove`s break that
-// order, e.g. from a custom `diff`, are left out and so treated
-// positionally; nested operations that break it can give wrong markers.
-// Arrays changed only at the tail are left out too, as every survivor
-// keeps its index.
+// An array's after-length and the indices of its `remove`s and `add`s, in
+// patch order.
 type ArrayEdits = { length: number; removed: number[]; added: number[] }
 
 // Whether every remove and add of an array is at its tail. `removed` is
@@ -1423,7 +1375,18 @@ function onlyAtTail ({ length, removed, added }: ArrayEdits): boolean {
     (a === 0 || (added[0] === kept && added[a - 1] === length - 1))
 }
 
-function collectArrayEdits (
+// Where each element of every array the patch reshaped came from, keyed by
+// the array's pointer: for each after-index, the before-index of the same
+// element, or -1 if the patch added it. Built from the array's `remove`s
+// and `add`s, in the order `defaultDiff` emits them: every remove first,
+// descending, then adds ascending, and operations inside an element after
+// the removes, at its after-array index (keys are compared with
+// after-site pointers). Arrays whose `add`s and `remove`s break that
+// order, e.g. from a custom `diff`, are left out and so treated
+// positionally; nested operations that break it can give wrong or missing
+// markers. Arrays changed only at the tail are left out too, as every
+// survivor keeps its index.
+function collectArrayOrigins (
   patch: JournalPatch[],
   redactedAfter: unknown
 ): Map<string, Int32Array> {
@@ -1562,7 +1525,7 @@ export function synthesizeRedactedChangeOps (
   redactedAfter: unknown
 ): JournalPatch[] {
   if (beforeSites.size === 0 || afterSites.size === 0) return patch
-  const origins = collectArrayEdits(patch, redactedAfter)
+  const origins = collectArrayOrigins(patch, redactedAfter)
   const idx = buildCoverageIndex(patch, origins)
   const markers: JournalPatch[] = []
   for (const [pointer, after] of afterSites) {

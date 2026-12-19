@@ -60,7 +60,14 @@ await sbp('chelonia/configure', {
     snapshotInterval: 50,        // default DEFAULT_SNAPSHOT_INTERVAL
     contractIDs: [],             // empty = all contracts; or whitelist a subset
     redactions: [
-      { path: 'profiles.*.email', redact: shortHashRedactor },
+      // Random, secret values (tokens): a hash tells the values apart without
+      // revealing them.
+      { path: 'invites.*.secret', redact: shortHashRedactor },
+      // Guessable values (emails, roles, …): a constant sentinel. A change still
+      // shows as a `redacted: true` marker.
+      { path: 'profiles.*.email', redact: () => '[REDACTED]' },
+      { path: 'profiles.*.role', redact: () => '[REDACTED]' },
+      // Values to hide entirely: a sentinel as well.
       { path: 'secrets.apiKey', redact: () => '[REDACTED]' }
     ],
     markRedactedChanges: true,   // default while diff/applyPatch are the built-ins
@@ -192,28 +199,61 @@ element that only shifted is not rewritten:
 - **In-place replacement.** Between two matched elements, as many
   elements on each side are diffed field by field with the ones whose
   place they took, as with index-by-index diffing. An array that kept
-  its length is paired by position throughout when the alignment would
-  remove, add or diff more elements than that takes operations (one per
-  added or removed key and per other differing value, counted through
-  nested objects and arrays of one length); a tie keeps the alignment.
-  So `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records two `replace`s, and
-  a ring of 5 strings that dropped and appended 3 records 5 `replace`s
-  instead of 3 `remove`s and 3 `add`s. The rule leaves out a ring of
-  objects or arrays (changed at both ends, with every matched element
-  moved by the same number of places), whose elements it would each
-  diff with another one.
+  its length is instead paired by position throughout when that gives a
+  patch with fewer operations than the alignment's; a tie keeps the
+  alignment. Both patches are counted as recorded, nested operations
+  included (two elements the alignment diffs with each other count the
+  operations of that diff), leaving out the elements the alignment diffs
+  with the one in their own place, which record the same operations
+  either way. So `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records two
+  `replace`s, and a ring of 5 strings that dropped and appended 3
+  records 5 `replace`s rather than 3 `remove`s and 3 `add`s: fewer
+  operations, though more bytes. But
+  `['x', [1, 2, 3], [4, 5, 6], [7, 8, 9, 10], [11, 12, 13]]` →
+  `['x', [14, 15, 16, 17], [7, 8, 9, 10], [18, 19, 20], [21, 22, 23, 24]]`
+  keeps the alignment's 3 `remove`s and 3 `add`s instead of rewriting
+  each list item by item (16 operations, or 28 with each number `n`
+  wrapped as `{ v: { n } }`). The rule leaves out a ring of objects or
+  arrays (changed at both ends, with every matched element moved by the
+  same number of places), whose elements it would each diff with
+  another one. Its work does not compound with depth: the patch pairing
+  by position is built only until it is as long as the alignment's, and
+  arrays nested in the elements whose patches are compared (those the
+  alignment diffs with another one, and those paired by position) are
+  not decided again: they keep the alignment's patch, even where pairing
+  them by position would take fewer operations. So where a record moved
+  one place in an array that kept its length, its list
+  `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records 2 `remove`s and 2
+  `add`s, and the ring of 5 strings above 3 `remove`s and 3 `add`s.
+  Elements the alignment diffs with the one in their own place are
+  diffed once the choice is made, and the arrays in them are decided as
+  above: in a record that kept its place, that list records 2
+  `replace`s. Each value is thus diffed at most twice, however deep it
+  lies. Operations are counted, not bytes, so pairing by position can
+  record in full an element that the alignment only edits: in
+  `['p', 'm', r, 'n', 'z']` → `['m', s, 'n', 'c', 'z']`, where `s` is
+  the record `r` with 3 of its fields changed, it records 4 `replace`s,
+  one of them holding all of `s` however large, rather than the
+  alignment's `remove`, 3 `replace`s and `add`. A hidden change in such
+  an element then gets no marker, as in any subtree replaced wholesale
+  (see [Changes behind a constant redactor](#changes-behind-a-constant-redactor)).
 - **Pairing next to removes and inserts.** Where the two sides of a
   stretch between matches differ in length, changed elements are paired,
   in order, with the most alike old ones and diffed field by field; the
   others are removed or added. Two objects are alike when more than half
-  of their keys hold equal values, or alike ones; two arrays when at
-  least half of their elements match in order; any other two values
-  (e.g. two strings, or an object and a number) always are. So an object
-  that changed in half or more of its fields next to a removed or
-  inserted element is removed and added again, while strings and
-  numbers pair from the start of the stretch, not necessarily with the
-  value they replaced: `['a', 'b', 'c', 'd']` → `['B', 'c', 'd', 'e']`
-  records `remove /1`, `replace /0` (`'B'`) and `add /3` (`'e'`).
+  of their keys hold equal values, or alike ones (a key holding
+  `undefined` counts as absent, here and in the sizes of the fallback
+  below). Two arrays are alike when at least half of their elements
+  match in order, as far as a short search finds them: past about 4
+  changed elements spread through 100, 14 through 1000 or 50 through
+  10,000, only the elements before the first change and after the last
+  one count. Any other two values (e.g. two strings, or an object and a
+  number) always are. So an object that changed in half or more of its
+  fields next to a removed or inserted element is removed and added
+  again, while strings and numbers pair from the start of the stretch,
+  not necessarily with the value they replaced: `['a', 'b', 'c', 'd']` →
+  `['B', 'c', 'd', 'e']` records `remove /1`, `replace /0` (`'B'`) and
+  `add /3` (`'e'`).
 - **Operation order.** Within each array, every `remove` comes first,
   in descending order of its index in the before-array, followed by the
   `add`s and nested operations in ascending order of their index in the
@@ -223,7 +263,7 @@ element that only shifted is not rewritten:
   in work. Past the bound, elements are in practice paired by position,
   as index-by-index diffing does, so elements that only shifted are
   rewritten. That takes edits that are many on both sides, or large
-  elements next to an edit:
+  elements among several changed ones:
   - Removing or inserting one run of adjacent elements never falls
     back: dropping the 500 oldest entries of 1000 records 500 `remove`s.
   - A ring buffer that dropped and appended *k* entries at once falls
@@ -236,12 +276,40 @@ element that only shifted is not rewritten:
     in an array of 100, about 85 in one of 1000, never in one of 20.
   - A reversed array falls back from 12 elements.
   - Between two matches, many elements removed and others inserted in
-    one place are paired by position (e.g. 12 chat messages replaced by
-    11 others), and so are large elements: once they hold a few hundred
-    values each (an object of about 500 keys, an array of about 250
-    items), one removed element next to an edited neighbour is enough,
-    and the patch then rewrites every differing value (over 500
-    operations instead of 2 for objects of 520 keys).
+    one place are paired by position: from 13 chat messages of 4 fields
+    replaced by 12 others, fewer for messages with more fields or with
+    nested values (10 by 9 at 8 fields, 7 by 6 at 20, and from 8 by 7 to
+    11 by 10 at 4 fields plus a small nested object or array, depending
+    on its shape), however long their strings.
+  - Large elements are paired by position too when each is compared
+    with several others: two edited objects of about 500 keys next to a
+    removed one (three of about 100 keys), an edited array of about 1000
+    strings or numbers next to two removed ones, or an edited object of
+    about 1000 keys next to three small objects removed or inserted
+    (about 130 keys next to ten). Keys holding objects or arrays of a
+    few values lower these sizes, by how much depending on their shape:
+    two edited objects of about 20 to 105 keys (about 105 holding
+    objects of one number, 55 to 70 holding arrays of one). The patch
+    then diffs each with the element in its place, rewriting every value
+    that differs (over 1000 operations instead of 3 for two objects of
+    520 keys).
+  - An edited object keeps its old version next to up to 255 removed
+    ones of its size, however many keys they have, if those hold strings
+    or numbers. Keys holding objects or arrays of a few values lower
+    that, depending on their shape: at 300 keys, to between 1 and 12
+    removed ones for objects and between none and 8 for arrays. With
+    arrays of numbers or strings that differ from one record to the
+    next, it is not kept even next to one removed past about 130 to 1050
+    keys.
+  - An edited array next to one removed array keeps its old version
+    while its changes lie in one stretch of at most half of it, or are
+    as few as the search for alike arrays allows (see above): about 4
+    spread through 100 items, 14 through 1000 and 50 through 10,000, but
+    no more than about 22 in an array of strings or numbers. Past that,
+    both arrays are removed and the new one is added in full or, from
+    about 2500 strings or numbers, it may be diffed item by item with
+    the removed one (10,001 operations for 23 changes spread through
+    10,000).
 
 ### `chelonia/journal/reconstruct(contractID): unknown | undefined`
 
@@ -307,7 +375,7 @@ the raw value of a redacted field — and `reconstruct` returns the
 already-redacted view.
 
 ```js
-{ path: 'profiles.*.email', redact: shortHashRedactor }
+{ path: 'profiles.*.email', redact: () => '[REDACTED]' }
 ```
 
 - `path` is a dotted segment list (`a.b.c`). `*` matches any single
@@ -394,23 +462,28 @@ projection hit the same problem.
   Equal values also give equal outputs in every journal, which links
   them across contracts and devices. Use it for values that are both
   random and secret, such as tokens.
-- Up to v2.2.1 it returned the *first* 8 characters, which encode
-  the hash's fixed multihash prefix (`z2Drjgb` plus one character),
-  so it took only about 18 values: different values often shared an
-  output, and about one change in 18 to a hashed value showed only
-  as a marker. Journals recorded with it keep those values in their
-  snapshots and patches. After upgrading, a value that an event
-  changes or adds gets a new hash while the others keep their old
-  one, so the reconstructed state mixes old and new hashes until the
-  next snapshot (at most `snapshotInterval` events later), and
-  `chelonia/journal/get` returns old hashes until the window is
-  trimmed (within `2 * snapshotInterval` events). Snapshots flagged
-  `replayed: true` do not count: each is rebuilt from the window, so it
-  keeps the old hashes and delays both by another `snapshotInterval`
-  events (see [Journal-side failures](#journal-side-failures)).
-  To avoid both, clear these journals once with
-  [`chelonia/journal/clear`](#cheloniajournalclearcontractid-number)
-  after upgrading, which also drops their history.
+
+**Upgrading from v2.2.1 or earlier.** Up to v2.2.1, `shortHashRedactor`
+returned the *first* 8 characters, which encode the hash's fixed
+multihash prefix (`z2Drjgb` plus one character), so it took only about
+18 values: different values often shared an output, and about one change
+in 18 to a hashed value showed only as a marker. Its output now singles
+out each value, so if you hash values someone could guess with it
+(emails, phone numbers, names, IDs), switch those directives to a
+constant sentinel before upgrading (see below). Journals recorded
+before upgrading keep the old outputs in their snapshots and patches.
+After upgrading, a value that an event changes or adds gets a new hash
+while the others keep their old one, so the reconstructed state mixes
+old and new hashes until the next snapshot (at most `snapshotInterval`
+events later), and `chelonia/journal/get` returns old hashes until the
+window is trimmed (within `2 * snapshotInterval` events). Snapshots
+flagged `replayed: true` do not count: each is rebuilt from the window,
+so it keeps the old hashes and delays both by another
+`snapshotInterval` events (see
+[Journal-side failures](#journal-side-failures)). To avoid both, clear
+these journals once with
+[`chelonia/journal/clear`](#cheloniajournalclearcontractid-number)
+after upgrading, which also drops their history.
 
 For values someone could guess, use a constant sentinel:
 
@@ -487,7 +560,7 @@ order, and any operation inside one of its elements after the `remove`s,
 at the element's index in the after-array. An array whose `add` /
 `remove` operations follow another order, or use an index such as `-`,
 is compared index by index; nested operations that break the rule can
-give wrong markers.
+give wrong or missing markers.
 
 ### Changes behind a constant redactor
 
@@ -805,10 +878,13 @@ JSON-shape details worth knowing:
   a key holding `undefined` as absent — matching `JSON.stringify`, where
   `{ a: undefined }` serializes to `{}` — so adding or removing it while
   it holds `undefined` records nothing, and setting it to `undefined`
-  records a `remove`. A redaction skips such a key (see
-  [Redactions](#redactions)). State that needs to distinguish "absent"
-  from "present but undefined" must supply a custom `diff` /
-  `applyPatch`.
+  records a `remove`. Aligning and pairing array elements (see
+  [How arrays are diffed](#how-arrays-are-diffed)) read `undefined` as
+  JSON has it too, at every size, so it never makes the diff match or
+  pair elements otherwise than in the state's JSON copy. A redaction
+  skips such a key (see [Redactions](#redactions)). State that needs to
+  distinguish "absent" from "present but undefined" must supply a custom
+  `diff` / `applyPatch`.
 - **`undefined` lasts until the journal is reloaded from JSON.** The
   journal's clone writes `null` for a hole but keeps `undefined`
   (`{ a: undefined }` clones to `{ a: undefined }`, `[undefined]` to
@@ -834,7 +910,9 @@ JSON-shape details worth knowing:
   them under a key and writes `null` for them in an array, as for
   `undefined`, but the journal records them as values. Once the journal
   is reloaded from JSON, an `add` or `replace` of one has lost its
-  `value`, and `reconstruct` fails until the next snapshot. Chelonia
+  `value`, and a snapshot that held one under a key has lost that key,
+  so the next event's `remove` (or `replace`) of that key fails as well:
+  either way `reconstruct` fails until the next snapshot. Chelonia
   processes every event on a JSON copy of the state, so they are gone
   from contract state after the next event anyway.
 
@@ -873,7 +951,7 @@ descending order, then the `add`s in ascending order, and operations
 inside its elements after its `remove`s, at after-array indices. Arrays
 whose `add` / `remove` operations follow another order are compared
 index by index; nested operations that break the rule can give wrong
-markers.
+or missing markers.
 
 To revert to the built-ins after a swap, pass them explicitly:
 
@@ -910,8 +988,15 @@ await sbp('chelonia/configure', {
     snapshotInterval: 25,
     contractIDs: [],
     redactions: [
-      { path: 'profiles.*.email', redact: shortHashRedactor },
-      { path: 'secrets.*',        redact: () => '[REDACTED]' }
+      // Random, secret values (tokens): a hash tells the values apart without
+      // revealing them.
+      { path: 'invites.*.secret', redact: shortHashRedactor },
+      // Guessable values (emails, roles, …): a constant sentinel. A change still
+      // shows as a `redacted: true` marker.
+      { path: 'profiles.*.email', redact: () => '[REDACTED]' },
+      { path: 'profiles.*.role', redact: () => '[REDACTED]' },
+      // Values to hide entirely: a sentinel as well.
+      { path: 'secrets.*', redact: () => '[REDACTED]' }
     ],
     markRedactedChanges: true,
     diff: defaultDiff,
