@@ -106,21 +106,22 @@ export function parseDottedPath (path: string): string[] {
 // longest common subsequence). Between two matches, elements
 // replaced in place (as many on each side) are diffed field by field by
 // position, and so is a whole same-length array when that takes fewer
-// operations than the alignment, unless it is a ring of objects or arrays
-// or lies in an element diffed both ways to make that choice for an array
-// holding it (see `diffArrays`). Elsewhere changed elements are paired in
-// order with the most alike old ones and diffed field by field, and the
-// rest are removed or added (see `pairGap`). An element that moved past
-// others, or changed in half or more of its fields next to a removed or
-// inserted element, is removed and added again. An element that only
-// shifted is tracked, unless the edits are many on both sides and spread
-// out: the LCS (see `LCS_BUDGET_PER_ELEMENT`) then gives up, and elements
-// are in practice paired by position as index-by-index diffing would pair
-// them. A single run of removed or inserted elements never falls back. The
-// pairing gives up on large elements each compared with several others
-// (see `PAIRING_BUDGET_PER_VALUE`), so two edited elements of a few
-// hundred values next to a removed one are diffed with the elements in
-// their places. Per array, every `remove` comes first, in descending
+// operations than the alignment, unless it is a ring whose last matched
+// element is an object or array, or lies in an element diffed both ways to
+// make that choice for an array holding it (see `diffArrays`). Elsewhere
+// changed elements are paired in order with the most alike old ones and
+// diffed field by field, and the rest are removed or added (see
+// `pairGap`). An element that moved past others, or changed in half or
+// more of its fields next to a removed or inserted element, is removed and
+// added again. An element that only shifted is tracked, unless the edits
+// are many on both sides and spread out: the LCS (see
+// `LCS_BUDGET_PER_ELEMENT`) then gives up, and elements are in practice
+// paired by position as index-by-index diffing would pair them. A single
+// run of removed or inserted elements never falls back. The pairing gives
+// up on large elements each compared with several others (see
+// `PAIRING_BUDGET_PER_VALUE`), so two edited elements of a few hundred
+// values next to a removed one are diffed with the elements in their
+// places. Per array, every `remove` comes first, in descending
 // before-index order, then `add`s and nested operations in ascending
 // after-index order. So removes address the before-array and every other
 // operation the after-array, and each index is valid when the patch is
@@ -282,11 +283,12 @@ function diffArrays (
   // ties keeping the alignment: `decideInPlace` builds both and keeps the
   // shorter. Not inside either patch it builds (see `candidates`): there an
   // array that kept its length keeps the alignment's patch, as one of
-  // another length does. Nor for a ring of objects or arrays, changed at
-  // both ends with every match at one nonzero offset: the whole array
-  // shifted, and pairing by position would diff each element with another
-  // one (rewriting its id and nested fields, and marking its redacted ones)
-  // where the alignment tracks it.
+  // another length does. Nor for a ring, changed at both ends with every
+  // match at one nonzero offset, whose last match is an object or array
+  // (only that one is checked; the others may be primitives): the whole
+  // array shifted, and pairing by position would diff each element with
+  // another one (rewriting its id and nested fields, and marking its
+  // redacted ones) where the alignment tracks it.
   // A shifted-looking stretch between unchanged ends is left to the rule:
   // in-place edits of repeated values often align that way.
   if (matches && matches.length > 0 && bArr.length === aArr.length && !candidates.has(out)) {

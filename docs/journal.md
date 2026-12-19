@@ -213,16 +213,18 @@ element that only shifted is not rewritten:
   `['x', [14, 15, 16, 17], [7, 8, 9, 10], [18, 19, 20], [21, 22, 23, 24]]`
   keeps the alignment's 3 `remove`s and 3 `add`s instead of rewriting
   each list item by item (16 operations, or 28 with each number `n`
-  wrapped as `{ v: { n } }`). The rule leaves out a ring of objects or
-  arrays (changed at both ends, with every matched element moved by the
-  same number of places), whose elements it would each diff with
-  another one. Its work does not compound with depth: the patch pairing
-  by position is built only until it is as long as the alignment's, and
-  arrays nested in the elements whose patches are compared (those the
-  alignment diffs with another one, and those paired by position) are
-  not decided again: they keep the alignment's patch, even where pairing
-  them by position would take fewer operations. So where a record moved
-  one place in an array that kept its length, its list
+  wrapped as `{ v: { n } }`). The rule leaves out a ring (changed at
+  both ends, with every matched element moved by the same number of
+  places) whose last matched element is an object or array, such as a
+  ring of records: pairing by position would diff each of its elements
+  with another one. Its work does not compound with depth: the patch
+  pairing by position is built only until it is as long as the
+  alignment's, and arrays nested in the elements whose patches are
+  compared (those the alignment diffs with another one, and those
+  paired by position) are not decided again: they keep the alignment's
+  patch, even where pairing them by position would take fewer
+  operations. So where a record moved one place in an array that kept
+  its length, its list
   `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records 2 `remove`s and 2
   `add`s, and the ring of 5 strings above 3 `remove`s and 3 `add`s.
   Elements the alignment diffs with the one in their own place are
@@ -299,7 +301,7 @@ element that only shifted is not rewritten:
     that, depending on their shape: at 300 keys, to between 1 and 12
     removed ones for objects and between none and 8 for arrays. With
     arrays of numbers or strings that differ from one record to the
-    next, it is not kept even next to one removed past about 130 to 1050
+    next, it is not kept even next to one removed past about 105 to 1040
     keys.
   - An edited array next to one removed array keeps its old version
     while its changes lie in one stretch of at most half of it, or are
@@ -307,7 +309,7 @@ element that only shifted is not rewritten:
     spread through 100 items, 14 through 1000 and 50 through 10,000, but
     no more than about 22 in an array of strings or numbers. Past that,
     both arrays are removed and the new one is added in full or, from
-    about 2500 strings or numbers, it may be diffed item by item with
+    about 2150 strings or numbers, it may be diffed item by item with
     the removed one (10,001 operations for 23 changes spread through
     10,000).
 
