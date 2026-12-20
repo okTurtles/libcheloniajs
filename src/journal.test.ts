@@ -348,6 +348,25 @@ describe('journal: defaultDiff array alignment', () => {
     ])
   })
 
+  it('keeps the patch order when an array that kept its length is edited across indices', () => {
+    // As above, but the unchanged last message stops the array counting as
+    // a ring, so the alignment's patch is weighed against the positional
+    // one before it is emitted. Removes still come first, descending, then
+    // the rest by after-index: msg 2's edit (diffed across indices), the
+    // two adds, then msg 5's edit at its own index.
+    const after = [...msgs(2, 3), msg(9), msg(10), msg(5), msg(6)]
+    after[0].text = 'edited'
+    after[5].text = 'edited too'
+    assert.deepStrictEqual(assertRoundTrip(msgs(0, 7), after), [
+      { op: 'remove', path: '/1' },
+      { op: 'remove', path: '/0' },
+      { op: 'replace', path: '/0/text', value: 'edited' },
+      { op: 'add', path: '/3', value: msg(9) },
+      { op: 'add', path: '/4', value: msg(10) },
+      { op: 'replace', path: '/5/text', value: 'edited too' }
+    ])
+  })
+
   it('pairs a changed element with the most similar one in its gap', () => {
     // Deleting msg 2 rewrites the reply right after it; the reply is paired
     // with its old version whichever side of the gap it is on.

@@ -304,22 +304,9 @@ function diffArrays (
       return
     }
   }
-  for (let p = removes.length - 1; p >= 0; p--) {
-    out.push({ op: 'remove', path: segmentsToPointer([...segments, String(removes[p])]) })
-  }
-  for (let p = 0; p < steps.length; p += 2) {
-    const ai = steps[p]
-    const bi = steps[p + 1]
-    if (bi < 0) {
-      out.push({
-        op: 'add',
-        path: segmentsToPointer([...segments, String(ai)]),
-        value: cloneValue(readElement(aArr, ai))
-      })
-    } else {
-      diffInto(readElement(bArr, bi), readElement(aArr, ai), [...segments, String(ai)], out)
-    }
-  }
+  emitAlignmentPatch(aArr, segments, out, removes, steps, (_p, ai, bi) => {
+    diffInto(readElement(bArr, bi), readElement(aArr, ai), [...segments, String(ai)], out)
+  })
 }
 
 // The two patches `decideInPlace` builds to compare them. Arrays diffed
@@ -401,6 +388,27 @@ function decideInPlace (
     }
     return
   }
+  emitAlignmentPatch(aArr, segments, out, removes, steps, (p, ai, bi) => {
+    if (ai === bi) {
+      diffInto(readElement(bArr, bi), readElement(aArr, ai), [...segments, String(ai)], out)
+    } else {
+      for (let o = crossFrom[p / 2]; o < crossFrom[p / 2 + 1]; o++) out.push(cross[o])
+    }
+  })
+}
+
+// Emits an array's alignment patch in the order `defaultDiff` documents:
+// every `remove` first, in descending before-index order, then `add`s and
+// the operations of paired elements (`emitPaired`) in ascending
+// after-index order. `removes` and `steps` are as `pairGap` builds them.
+function emitAlignmentPatch (
+  aArr: unknown[],
+  segments: string[],
+  out: JournalPatch[],
+  removes: number[],
+  steps: number[],
+  emitPaired: (p: number, ai: number, bi: number) => void
+): void {
   for (let p = removes.length - 1; p >= 0; p--) {
     out.push({ op: 'remove', path: segmentsToPointer([...segments, String(removes[p])]) })
   }
@@ -413,10 +421,8 @@ function decideInPlace (
         path: segmentsToPointer([...segments, String(ai)]),
         value: cloneValue(readElement(aArr, ai))
       })
-    } else if (ai === bi) {
-      diffInto(readElement(bArr, bi), readElement(aArr, ai), [...segments, String(ai)], out)
     } else {
-      for (let o = crossFrom[p / 2]; o < crossFrom[p / 2 + 1]; o++) out.push(cross[o])
+      emitPaired(p, ai, bi)
     }
   }
 }
