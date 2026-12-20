@@ -834,6 +834,36 @@ describe('chelonia/kv/set', () => {
     }
   })
 
+  it('overwrites a malformed-stamp value with its etag, from onconflict or the cause', async () => {
+    const { contractID, signingKeyId, signingKey } = setupContract()
+    const malformed = signValue(signingKey, 'settings', { x: 9 }, '01')
+    // Only a write that matches the stored value's etag goes through
+    const posts = recordPosts((n) =>
+      posts[n].ifMatch === 'etag-m' ? accepted() : conflict(malformed, 'etag-m'))
+    const set = (options: Record<string, unknown>) => within(
+      sbp('chelonia/kv/set', contractID, 'settings', { x: 1 }, { signingKeyId, ...options }),
+      'kv/set'
+    )
+    const seen: unknown[] = []
+
+    const result = await set({
+      allowUnverifiedConflict: true,
+      onconflict: (args: ConflictArgs) => {
+        seen.push([args.currentStatus, args.etag])
+        return merge(args)
+      }
+    })
+    assert.deepStrictEqual(result, { etag: 'cid-ok' })
+    assert.deepStrictEqual(seen, [['malformed', 'etag-m']])
+
+    const e = await set({}).catch((e: unknown) => e)
+    assert.ok(e instanceof ChelErrorKvMaxAttempts)
+    assert.deepStrictEqual(e.cause, { currentStatus: 'malformed', etag: 'etag-m' })
+    const { etag } = e.cause as KvConflictCause
+    assert.deepStrictEqual(await set({ ifMatch: etag }), { etag: 'cid-ok' })
+    assert.deepStrictEqual(posts.map(({ ifMatch }) => ifMatch), ['""', 'etag-m', '""', 'etag-m'])
+  })
+
   it('re-signs the same write once the height a 409 needs arrives, without onconflict', async () => {
     const { contractID, signingKeyId } = setupContract()
     const posts = recordPosts((n) => {
