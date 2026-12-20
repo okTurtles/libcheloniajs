@@ -259,6 +259,25 @@ describe('chelonia/kv/set', () => {
     assert.deepStrictEqual(e.cause, { currentStatus: 'present', currentData: { x: 'b' }, etag: 'etag-1' })
   })
 
+  it("passes kv/set's conflict error through queuedSet unchanged", async () => {
+    const { contractID, signingKey } = setupContract()
+    const value = signValue(signingKey, 'settings', { x: 9 }, '1')
+    const calls = stubFetch(() => conflict(value, 'etag-1'))
+
+    const e = await within(sbp('chelonia/kv/queuedSet', {
+      contractID,
+      key: 'settings',
+      data: { x: 1 },
+      signingKeyName: '#sak',
+      maxAttempts: 2,
+      onconflict: merge
+    }).catch((e: unknown) => e), 'kv/queuedSet')
+    // Unlike kv/update and clear, which remap it to ChelErrorKvConflict
+    assert.strictEqual((e as Error).name, 'ChelErrorKvMaxAttempts')
+    assert.ok(isKvConflict(e))
+    assert.deepStrictEqual(calls, ['POST', 'POST'])
+  })
+
   it('rejects a final ahead or malformed 412 with a height error unless allowed', async () => {
     const { contractID, signingKeyId, signingKey } = setupContract()
     kvHeightTimings.waitMs = 60_000

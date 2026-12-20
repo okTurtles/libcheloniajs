@@ -8,8 +8,9 @@ import type { KvConflictCause } from './types.js'
 // Thrown by the low-level `chelonia/kv/set` primitive when the
 // conflict-retry loop exhausts `maxAttempts`, on a 412 without
 // `onconflict`, or on a server value that can't be read (`reason`).
-// `chelonia/kv/update`, `clear` and `queuedSet` catch this and remap it to
-// the public `ChelErrorKvConflict`.
+// `chelonia/kv/update` and `clear` catch this and remap it to the public
+// `ChelErrorKvConflict`; `queuedSet` passes it through, and `isKvConflict`
+// matches both.
 //
 // Internal — not part of the published API. The package's
 // `exports` map intentionally does not expose `./internal-errors`,
