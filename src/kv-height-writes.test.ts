@@ -12,7 +12,7 @@ import { kvHeightTimings } from './kv-height.js'
 import { until, within } from './test-utils.js'
 import type { ChelKvGetResult, ChelKvOnConflictCallback, JSONType } from './types.js'
 
-// An abort rejects with its reason if that is an Error (STOP, GONE below); with a
+// An abort rejects with its reason if that is an Error (STOP below); with a
 // non-Error reason, or none (chelonia/reset aborts without one), with an AbortError
 const STOP = new Error('stop')
 
@@ -419,7 +419,7 @@ describe('Slot writes and contract heights', () => {
   })
 })
 
-describe('update\'s reducer basis', () => {
+describe('chelonia/kv/get aborts', () => {
   installKvHarness()
 
   it("a raw kv/get's signal aborts its own GET only, and a reset aborts it too", async () => {
@@ -510,9 +510,7 @@ describe('KV requests in flight that the caller aborts', () => {
   for (const { name, method, key, call } of inFlight) {
     it(`${name}: rejects with an Error reason, else with an AbortError`, async () => {
       defineSlot({ key: 'prefs', defaultValue: {} })
-      defineSlot({ key: 'lazy', defaultValue: {}, autoLoad: 'never' })
       writeAsDeviceB('prefs', { theme: 'dark' })
-      writeAsDeviceB('lazy', { theme: 'dark' })
       await activate()
       let release!: () => void
       const released = new Promise<void>((resolve) => { release = resolve })

@@ -796,7 +796,7 @@ describe('chelonia/kv/set', () => {
       assert.deepStrictEqual(calls, [...source.requests, 'POST'])
     })
 
-    it(`rejects a value from ${source.label} it can't verify, without onconflict`, async () => {
+    it(`rejects a value from ${source.label} it can't verify, without calling onconflict`, async () => {
       const { contractID, signingKeyId, signingKey } = setupContract()
       let onconflictCalls = 0
       const set = async (stamp: string, heightWaitMs: number) => {

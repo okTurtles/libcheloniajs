@@ -11,7 +11,6 @@ import { afterEach, beforeEach } from 'node:test'
 
 import './chelonia.js'
 import { encryptedOutgoingData } from './encryptedData.js'
-import { kvHeightAheadCause } from './errors.js'
 import { CONTRACTS_MODIFIED } from './events.js'
 import type { KV_NOOP } from './kv-constants.js'
 import { kvHeightTimings } from './kv-height.js'
@@ -88,9 +87,6 @@ export const update = (
   sbp('chelonia/kv/update', { contractID: CONTRACT_ID, key, updater, ...options }),
   `update of ${key}`
 )
-
-export const aheadAt = (height: number) => (e: unknown): boolean =>
-  kvHeightAheadCause(e)?.requiredHeight === height
 
 // Like Node's `fetch`, a request rejects with its signal's reason as is (even one
 // that isn't an Error) as soon as it aborts, while the server carries on (a POST
