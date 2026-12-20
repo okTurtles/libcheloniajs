@@ -89,7 +89,7 @@ export function heightAheadError (
         ? `${server()}; the local contract has reached it, but a sync of it is still running`
         : `${server()}; the local contract ${at}, and a sync of it is still running`
       : caughtUp
-        ? `${server()}, which the local contract has reached since`
+        ? `${server()}, which the local contract has since reached`
         : `${server()}, but the local contract ${at}`
   const advice = syncing
     ? 'wait for the sync to end and retry'

@@ -108,7 +108,7 @@ describe('KV slot writes against the server', () => {
       `height ${START_HEIGHT + 2}`
     assert.deepStrictEqual(messages, [
       `${found}, but the local contract is at height ${START_HEIGHT}; sync the contract and retry`,
-      `${found}, which the local contract has reached since; retry`
+      `${found}, which the local contract has since reached; retry`
     ])
   })
 
