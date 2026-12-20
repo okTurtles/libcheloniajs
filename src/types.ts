@@ -305,7 +305,7 @@ export type KvUpdateCtx = {
 };
 
 /**
- * Called once the local contract commits `minHeight` or later. Internal.
+ * `fire` is called once the local contract commits `minHeight` or later. Internal.
  */
 export type KvHeightListener = { minHeight: number; fire: () => void };
 

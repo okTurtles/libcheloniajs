@@ -15,6 +15,8 @@ import { abortReason } from './utils.js'
 
 const CANONICAL_HEIGHT = /^(?:0|[1-9][0-9]*)$/
 
+// Not `WebSocket.OPEN`: tests, and a manual pubsub client before connect(), may
+// run without a global `WebSocket`
 export const WEBSOCKET_OPEN = 1
 
 // Mutable so that tests can shorten them
