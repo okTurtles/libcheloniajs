@@ -15,6 +15,7 @@ import {
   retainedContract, sleep, staleContract, waitFor
 } from './pubsub/test-harness.js'
 import type { RelayRequest, TestContract } from './pubsub/test-harness.js'
+import { within } from './test-utils.js'
 import type { ChelRootState } from './types.js'
 
 const SLOT = 'hung'
@@ -116,6 +117,38 @@ describe('chelonia/reset with a request that never settles', () => {
       }
     })
   }
+
+  // The abort ends the requests, but not queued work that ignores it
+  it('still waits for a queued function that never settles after resetDrainTimeout', async () => {
+    const { contractID } = await retainedContract(relay, pubsub)
+    let answer!: (response: Response) => void
+    const hung = new Promise<Response>((resolve) => { answer = resolve })
+    let syncing = false
+    relay.onRequest = ({ path }) => {
+      if (path !== `/latestHEADinfo/${contractID}`) return
+      syncing = true
+      return hung
+    }
+    const work = sbp('chelonia/contract/sync', contractID, { force: true })
+      .then(() => 'no error', (e: unknown) => (e as Error)?.name)
+    let open!: () => void
+    const gate = new Promise<void>((resolve) => { open = resolve })
+    const queued = sbp('chelonia/queueInvocation', contractID, () => gate)
+    assert.ok(await waitFor(() => syncing), 'did not sync')
+    let resetDone = false
+    const reset = sbp('chelonia/reset').then(() => { resetDone = true })
+    try {
+      const ended = await within(work, 'the sync to end after resetDrainTimeout', 2000)
+      assert.equal(ended, 'AbortError', 'the sync did not reject with an AbortError')
+      await sleep(300)
+      assert.equal(resetDone, false, 'the reset did not wait for the queued function')
+    } finally {
+      open()
+      answer(new Response('', { status: 500 }))
+      relay.onRequest = undefined
+      await within(Promise.all([reset, queued]), 'the reset once the function settled', 2000)
+    }
+  })
 
   // A raw `kv/set` runs outside the queues, but after a 409 it waits for the
   // sync of the contract, which hangs here
