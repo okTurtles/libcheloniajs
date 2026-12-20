@@ -198,11 +198,19 @@ describe('chelonia/kv/set', () => {
     for (const onconflict of [undefined, null, 'merge']) {
       await assert.rejects(() => set(undefined, { onconflict }), TypeError)
     }
+    for (const onconflict of ['merge', {}, false]) {
+      await assert.rejects(
+        () => set({ x: 1 }, { onconflict }),
+        { name: 'TypeError', message: /`onconflict` must be a function/ },
+        String(onconflict)
+      )
+    }
     assert.deepStrictEqual(calls, [])
 
     for (const maxAttempts of [null, undefined, 1]) await set({ x: 1 }, { maxAttempts })
     for (const heightWaitMs of [null, undefined, 0, 2 ** 40]) await set({ x: 1 }, { heightWaitMs })
-    assert.deepStrictEqual(calls, Array(7).fill('POST'))
+    for (const onconflict of [null, undefined]) await set({ x: 1 }, { onconflict })
+    assert.deepStrictEqual(calls, Array(9).fill('POST'))
   })
 
   it('rejects a 412 without onconflict at once, describing its value', async () => {

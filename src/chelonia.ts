@@ -3123,6 +3123,9 @@ export default sbp('sbp/selectors/register', {
     if (heightWaitMs != null && !(Number.isFinite(heightWaitMs) && heightWaitMs >= 0)) {
       throw new TypeError(`[chelonia/kv] ${label}: \`heightWaitMs\` must be a finite number >= 0`)
     }
+    if (onconflict != null && typeof onconflict !== 'function') {
+      throw new TypeError(`[chelonia/kv] ${label}: \`onconflict\` must be a function`)
+    }
     if (data === undefined && typeof onconflict !== 'function') {
       throw new TypeError(
         `[chelonia/kv] ${label}: \`onconflict\` is required when \`data\` is undefined`
