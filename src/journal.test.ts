@@ -1442,14 +1442,17 @@ describe('journal: pairing budget', () => {
     const list = (ids: number[], extra: object = {}) =>
       ids.map((id) => ({ id, f1: 'v1', ...extra, text: 'a' }))
     const cases: Array<[unknown, unknown, number]> = [
-      // After-side keys, charged as keys read: live by position from 483
-      // fields, where the JSON copy pairs up to 512.
+      // If after-side keys holding `undefined` were charged as keys read, the
+      // live diff would pair by position from 423 fields (65 with three edited
+      // records next to a removed one), where the JSON copy pairs up to 512
+      // (100); from 483 (83) if they were also counted, as they once were.
       [records([0, 1, 2], 'a', 500), records([1, 2], 'b', 500, () => undefinedKeys(30)), 3],
       [records([0, 1, 2, 3], 'a', 90), records([1, 2, 3], 'b', 90, () => undefinedKeys(30)), 4],
       // Counted into the budget but not charged, they would pair live past 512.
       [records([0, 1, 2], 'a', 513), records([1, 2], 'b', 513, () => undefinedKeys(30)), 5],
-      // Before-side keys, skipped only as many times as the budget had
-      // units: live by position at any size up to 95 fields.
+      // If before-side keys holding `undefined` were skipped only as many times
+      // as the budget has units, the live diff would pair by position at every
+      // size up to 95 fields, where the JSON copy pairs up to 100.
       [records([0, 1, 2, 3], 'a', 80, () => undefinedKeys(200)), records([1, 2, 3], 'b', 80), 4],
       // Keys of a nested object, on either side: the JSON copies pair up to
       // 507 fields.
@@ -1457,9 +1460,9 @@ describe('journal: pairing budget', () => {
       [records([0, 1, 2], 'a', 508, sub(100)), records([1, 2], 'b', 508, sub(0)), 5],
       [records([0, 1, 2], 'a', 507, sub(0)), records([1, 2], 'b', 507, sub(100)), 3],
       [records([0, 1, 2], 'a', 508, sub(0)), records([1, 2], 'b', 508, sub(100)), 5],
-      // Keys of the after-side records of a nested list, which the
-      // alignment compares while pairing: charged, the list was diffed with
-      // the first removed one.
+      // Keys of the after-side records of a nested list, which the alignment
+      // compares while pairing: if they were charged, the list would be diffed
+      // with the first removed one.
       [
         [list(range(100, 5)), list(range(200, 5)), list(range(0, 20))],
         [[...list(range(0, 19), undefinedKeys(30)), { id: -1, f1: 'v1', text: 'z' }]],

@@ -226,7 +226,8 @@ element that only shifted is not rewritten:
   operations. So where a record moved one place in an array that kept
   its length, its list
   `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records 2 `remove`s and 2
-  `add`s, and the ring of 5 strings above 3 `remove`s and 3 `add`s.
+  `add`s, and the ring of 5 strings above records 3 `remove`s and
+  3 `add`s.
   Elements the alignment diffs with the one in their own place are
   diffed once the choice is made, and the arrays in them are decided as
   above: in a record that kept its place, that list records 2
@@ -389,17 +390,20 @@ already-redacted view.
     bookkeeping, but don't rely on that),
   - Return a **JSON-safe** replacement: `null`, strings, booleans,
     finite numbers, and arrays / plain objects thereof.
-- `redact` is called only where JSON has a value: a key holding
-  `undefined` is skipped like a missing key, and an array element
-  holding `undefined` is passed as `null`, which `JSON.stringify` writes
-  in its place. So `redact` never receives `undefined`, and the next
-  event, which gets the state through a JSON round trip, projects the
-  same value. A container is passed as the state holds it, though, keys
-  holding `undefined` included: a redactor that lists them
-  (`Object.keys(v)`) makes the next event record a change, and one that
-  copies them (`{ ...v }`) returns a result holding `undefined`, which
-  is not JSON-safe (see below): the event that wrote the `undefined`
-  records the sentinel, and the next one removes it.
+- `redact` is called only where the diff reads a value as present: a key
+  holding `undefined` is skipped like a missing key, and an array
+  element holding `undefined` is passed as `null`, which
+  `JSON.stringify` writes in its place. So `redact` never receives
+  `undefined`, and the next event, which gets the state through a JSON
+  round trip, projects the same value. A container is passed as the
+  state holds it, though, keys holding `undefined` included: a redactor
+  that lists them (`Object.keys(v)`) makes the next event record a
+  change, and one that copies them (`{ ...v }`) returns a result holding
+  `undefined`, which is not JSON-safe (see below): the event that wrote
+  the `undefined` records the sentinel, and the next one removes it.
+  Other values that JSON does not keep as they are (`NaN`, `Date`s,
+  functions, symbols) are passed as the state holds them (see
+  [Supported state shape](#supported-state-shape)).
 
 Non-JSON-safe results (`undefined`, `BigInt`, symbols, functions,
 non-finite numbers, class instances, cycles, and holes in a sparse
