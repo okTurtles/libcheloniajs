@@ -8,7 +8,7 @@ import path from 'node:path'
 import { env, fail, output, run, withoutCommands } from './lib.mjs'
 
 const options = { cwd: env('BUILD_REPO'), env: { ...process.env, LC_ALL: 'C' } }
-const reviewScript = path.join(env('HOME'), '.config/crush/skills/code-review/scripts/review.mjs')
+const reviewScript = path.join(env('HOME'), '.agents/skills/code-review/scripts/review.mjs')
 const prep = JSON.parse(output('node', [reviewScript, 'prep', '--base', 'base-build'], options))
 run('node', [reviewScript, 'clean', '--run-dir', String(prep.runDir)], {
   ...options, stdio: ['ignore', 'ignore', 'inherit']

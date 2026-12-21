@@ -525,9 +525,10 @@ jobs:
 
       # Installs the latest taoeffect/code-review skill on every run, so skill
       # updates reach reviews without workflow changes (unpinned by design,
-      # like crush itself). `-g -a crush --copy` writes one plain copy to
-      # ~/.config/crush/skills, which the sandboxed crush scans. It runs from
-      # $HOME so the checkout stays untouched.
+      # like crush itself). The skills CLI is pinned, since 1.12 moved where it
+      # puts Crush's skills and this step failed. `-g -a crush --copy` writes
+      # one plain copy to ~/.agents/skills, which the sandboxed crush scans. It
+      # runs from $HOME so the checkout stays untouched.
       #
       # The skills CLI is a third-party npx package that needs no secrets (the
       # skill repo is public, so an anonymous clone works). `env -i` passes it
@@ -547,9 +548,9 @@ jobs:
         run: |
           cd "$HOME"
           env -i PATH="$PATH" HOME="$HOME" DISABLE_TELEMETRY=1 NODE_OPTIONS="$NODE_OPTIONS" \
-            npx --yes skills add taoeffect/code-review --skill code-review -g -a crush --copy -y
+            npx --yes skills@1.12.1 add taoeffect/code-review --skill code-review -g -a crush --copy -y
 
-          SKILL_FILE="$HOME/.config/crush/skills/code-review/SKILL.md"
+          SKILL_FILE="$HOME/.agents/skills/code-review/SKILL.md"
           if [ ! -f "$SKILL_FILE" ]; then
             echo "::error::code-review skill install failed: $SKILL_FILE is missing"
             exit 1
