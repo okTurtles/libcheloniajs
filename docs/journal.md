@@ -187,132 +187,92 @@ the marker is safe to hand to any conformant JSON Patch library.
 #### How arrays are diffed
 
 Arrays are aligned by element, not compared index by index, so an
-element that only shifted is not rewritten:
+element that only shifted is usually not rewritten (the exceptions are
+below):
 
 - **Alignment.** Elements equal on both sides are matched in order,
   reading `undefined` as JSON does (see
-  [Supported state shape](#supported-state-shape)). A ring buffer that
-  drops its oldest entry and appends a new one records one `remove` and
-  one `add`; deleting or prepending an element records a single
-  operation. An element that moved past others (`a` when `[a, b, c]`
-  becomes `[b, c, a]`) is removed and added again.
-- **In-place replacement.** Between two matched elements, as many
-  elements on each side are diffed field by field with the ones whose
-  place they took, as with index-by-index diffing. An array that kept
-  its length is instead paired by position throughout when that gives a
-  patch with fewer operations than the alignment's; a tie keeps the
-  alignment. Both patches are counted as recorded, nested operations
-  included (two elements the alignment diffs with each other count the
-  operations of that diff), leaving out the elements the alignment diffs
-  with the one in their own place, which record the same operations
-  either way. So `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records two
-  `replace`s, and a ring of 5 strings that dropped and appended 3
-  records 5 `replace`s rather than 3 `remove`s and 3 `add`s: fewer
-  operations, though more bytes. But
-  `['x', [1, 2, 3], [4, 5, 6], [7, 8, 9, 10], [11, 12, 13]]` →
-  `['x', [14, 15, 16, 17], [7, 8, 9, 10], [18, 19, 20], [21, 22, 23, 24]]`
-  keeps the alignment's 3 `remove`s and 3 `add`s instead of rewriting
-  each list item by item (16 operations, or 28 with each number `n`
-  wrapped as `{ v: { n } }`). The rule leaves out a ring (changed at
-  both ends, with every matched element moved by the same number of
-  places) whose last matched element is an object or array, such as a
-  ring of records: pairing by position would diff each of its elements
-  with another one. Its work does not compound with depth: the patch
-  pairing by position is built only until it is as long as the
-  alignment's, and arrays nested in the elements whose patches are
-  compared (those the alignment diffs with another one, and those
-  paired by position) are not decided again: they keep the alignment's
-  patch, even where pairing them by position would take fewer
-  operations. So where a record moved one place in an array that kept
-  its length, its list
-  `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records 2 `remove`s and 2
-  `add`s, and the ring of 5 strings above records 3 `remove`s and
-  3 `add`s.
-  Elements the alignment diffs with the one in their own place are
-  diffed once the choice is made, and the arrays in them are decided as
-  above: in a record that kept its place, that list records 2
-  `replace`s. Each value is thus diffed at most twice, however deep it
-  lies. Operations are counted, not bytes, so pairing by position can
-  record in full an element that the alignment only edits: in
-  `['p', 'm', r, 'n', 'z']` → `['m', s, 'n', 'c', 'z']`, where `s` is
-  the record `r` with 3 of its fields changed, it records 4 `replace`s,
-  one of them holding all of `s` however large, rather than the
-  alignment's `remove`, 3 `replace`s and `add`. A hidden change in such
-  an element then gets no marker, as in any subtree replaced wholesale
-  (see [Changes behind a constant redactor](#changes-behind-a-constant-redactor)).
-- **Pairing next to removes and inserts.** Where the two sides of a
-  stretch between matches differ in length, changed elements are paired,
-  in order, with the most alike old ones and diffed field by field; the
-  others are removed or added. Two objects are alike when more than half
-  of their keys hold equal values, or alike ones (a key holding
-  `undefined` counts as absent, here and in the sizes of the fallback
-  below). Two arrays are alike when at least half of their elements
-  match in order, as far as a short search finds them: past about 4
-  changed elements spread through 100, 14 through 1000 or 50 through
-  10,000, only the elements before the first change and after the last
-  one count. Any other two values (e.g. two strings, or an object and a
-  number) always are. So an object that changed in half or more of its
-  fields next to a removed or inserted element is removed and added
-  again, while strings and numbers pair from the start of the stretch,
-  not necessarily with the value they replaced: `['a', 'b', 'c', 'd']` →
-  `['B', 'c', 'd', 'e']` records `remove /1`, `replace /0` (`'B'`) and
-  `add /3` (`'e'`).
-- **Operation order.** Within each array, every `remove` comes first,
-  in descending order of its index in the before-array, followed by the
-  `add`s and nested operations in ascending order of their index in the
-  after-array, so every index is valid when the patch is applied in
-  order.
-- **Fallback to pairing by position.** Aligning and pairing are bounded
-  in work. Past the bound, elements are in practice paired by position,
-  as index-by-index diffing does, so elements that only shifted are
-  rewritten. That takes edits that are many on both sides, or large
-  elements among several changed ones:
-  - Removing or inserting one run of adjacent elements never falls
-    back: dropping the 500 oldest entries of 1000 records 500 `remove`s.
-  - A ring buffer that dropped and appended *k* entries at once falls
-    back from *k* = 11 in a ring of 20, 17 in one of 100 and 46 in one
-    of 1000, however large its entries. The count is per side: a ring of
-    20 that drops 10 and appends 10 is still aligned. Rings of 11 or
-    fewer never fall back, though a ring of strings or numbers may be
-    paired by position by the in-place rule above.
-  - Removals or insertions spread through the array take more: about 30
-    in an array of 100, about 85 in one of 1000, never in one of 20.
-  - A reversed array falls back from 12 elements.
-  - Between two matches, many elements removed and others inserted in
-    one place are paired by position: from 13 chat messages of 4 fields
-    replaced by 12 others, fewer for messages with more fields or with
-    nested values (10 by 9 at 8 fields, 7 by 6 at 20, and from 8 by 7 to
-    11 by 10 at 4 fields plus a small nested object or array, depending
-    on its shape), however long their strings.
-  - Large elements are paired by position too when each is compared
-    with several others: two edited objects of about 500 keys next to a
-    removed one (three of about 100 keys), an edited array of about 1000
-    strings or numbers next to two removed ones, or an edited object of
-    about 1000 keys next to three small objects removed or inserted
-    (about 130 keys next to ten). Keys holding objects or arrays of a
-    few values lower these sizes, by how much depending on their shape:
-    two edited objects of about 20 to 105 keys (about 105 holding
-    objects of one number, 55 to 70 holding arrays of one). The patch
-    then diffs each with the element in its place, rewriting every value
-    that differs (over 1000 operations instead of 3 for two objects of
-    520 keys).
-  - An edited object keeps its old version next to up to 255 removed
-    ones of its size, however many keys they have, if those hold strings
-    or numbers. Keys holding objects or arrays of a few values lower
-    that, depending on their shape: at 300 keys, to between 1 and 12
-    removed ones for objects and between none and 8 for arrays. With
-    arrays of numbers or strings that differ from one record to the
-    next, it is not kept even next to one removed past about 105 to 1040
-    keys.
-  - An edited array next to one removed array keeps its old version
-    while its changes lie in one stretch of at most half of it, or are
-    as few as the search for alike arrays allows (see above): about 4
-    spread through 100 items, 14 through 1000 and 50 through 10,000, but
-    no more than about 22 in an array of strings or numbers. Past that,
-    both arrays are removed and the new one is added in full or, from
-    about 2150 strings or numbers, it may be diffed item by item with
-    the removed one (10,001 operations for 23 changes spread through
-    10,000).
+  [Supported state shape](#supported-state-shape)). A ring buffer of
+  different entries that drops its oldest one and appends a new one
+  records one `remove` and one `add`; deleting or prepending an element
+  records a single operation. Moves are not recorded as such: when
+  `[a, b, c]` becomes `[b, c, a]`, `a` is removed and added again, and
+  when two strings swap places, as in `['a', 'b', 'c']` →
+  `['c', 'b', 'a']`, each is replaced.
+- **In-place replacement.** Matched elements split the array into
+  stretches: before the first match, between two matches, and after the
+  last one. Without a match, the whole array is one stretch. If a stretch
+  has as many elements before the change as after it, each new element is
+  diffed field by field with the old one whose place it took, as
+  index-by-index diffing does.
+- **Arrays that kept their length.** Such an array is paired by position
+  throughout when that records fewer operations than the alignment,
+  nested operations included. A tie keeps the alignment.
+  - `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` records 2 `replace`s rather
+    than 2 `remove`s and 2 `add`s. A ring of 5 different strings that
+    dropped and appended 3 records 5 `replace`s rather than 3 `remove`s and 3 `add`s.
+  - Operations are counted, not bytes. In `['p', 'm', r, 'n', 'z']` →
+    `['m', s, 'n', 'c', 'z']`, where `s` is the record `r` with 3 of its
+    fields changed, one of the 4 `replace`s holds all of `s`, however
+    large. A change that your redactor hides in such an element gets no
+    marker, as in any subtree replaced wholesale (see
+    [Changes behind a constant redactor](#changes-behind-a-constant-redactor)).
+  - The rule leaves out a ring of records, as pairing by position would
+    diff each record with another one. Such a ring is an array changed at
+    both ends, with every matched element moved by the same number of
+    places in the same direction, whose last matched element is an object
+    or array.
+  - The choice is not always made again for arrays nested in the
+    elements, so the same change to a nested list can be recorded in two
+    ways. In an array that kept its length and its first or last element,
+    a record diffed with its old version at another index has its list
+    `[1, 0, 0, 1, 0]` → `[1, 1, 0, 1, 1]` recorded as 2 `remove`s and 2
+    `add`s, not as the 2 `replace`s above.
+- **Pairing next to removes and inserts.** If a stretch has a different
+  number of elements before and after the change, changed elements are
+  paired, in order, with the most alike old ones and diffed field by
+  field; the others are removed or added.
+  - Two objects are alike when more than half of their keys hold equal
+    values, or nested objects or arrays that are alike themselves. A key
+    holding `undefined` counts as absent. So an object that changed in
+    half or more of its fields is removed and added again.
+  - Two arrays are alike when at least half of their elements match in
+    order, as far as a short search finds them: if several changed
+    elements are spread through them, it can give up, and then only the
+    elements before the first change and after the last one count.
+  - Two other elements, such as two strings, or an object and a number,
+    can always be paired. They pair from the start of the stretch, not
+    necessarily with the value they replaced: `['a', 'b', 'c', 'd']` →
+    `['B', 'c', 'd', 'e']` records `remove /1`, `replace /0` (`'B'`) and
+    `add /3` (`'e'`).
+- **Operation order.** Within each array, the `remove`s of its own
+  elements come first, in descending order of their index in the
+  before-array. The `add`s and `replace`s of its elements, and all
+  operations inside them, follow in ascending order of the element's
+  index in the after-array. So every index is valid when the patch is
+  applied in order.
+- **Fallback to pairing by position.** The work spent on aligning and
+  pairing is bounded. When a change needs more, elements can be paired
+  by position instead, as index-by-index diffing does. The patch still
+  gives the right state, but it can be much longer: elements that only
+  shifted are rewritten, and an edited element can be diffed with another
+  one. Removing or inserting a single run of elements, with no other
+  change to the array, never leads to it. It can happen when:
+  - A long array changed in more than one place, and less than half of
+    what lies between its unchanged start and end is easy to match:
+    elements that occur once in each version, with their keys in the same
+    order, and did not move past each other. Examples are a large ring
+    buffer that replaced most of its entries at once, a long list put in
+    another order, or a long list of a few repeated values with removals
+    spread through it.
+  - Neighboring elements were edited or replaced, and their number changed
+    too, e.g. all records of a list were edited and one of them was
+    removed. This can happen from 14 records of 3 fields, or 6 of 30.
+  - Large elements (with many keys, or many values nested in them) were
+    edited next to removed or inserted ones.
+
+  To check a change of yours, run `defaultDiff(before, after)` on the
+  states before and after it.
 
 ### `chelonia/journal/reconstruct(contractID): unknown | undefined`
 
@@ -538,8 +498,11 @@ array element, the sites of the same element, even if it shifted to
 another index) and returns `true` when some operation (op and path)
 of the diff between the two `original`s is not exactly reproduced by
 the diff between the two `replacement`s — the leaf case being "the
-underlying value changed while its redacted projection did not". Two
-consequences worth knowing:
+underlying value changed while its redacted projection did not". Such
+an operation is ignored if no array of the `original`s had an element
+removed or added and both `replacement`s show the very values of the
+`original`s wherever these changed: then only the matching of array
+elements differs. Two consequences worth knowing:
 a change to a *visible sibling* alongside a hidden one still returns
 `true` (both diffs are non-empty but do not coincide), and a projection
 that changed wholesale at its root returns `false`. Note
@@ -612,8 +575,13 @@ Details worth knowing:
 - Container-returning redactors (e.g. keep `id`/`purpose`, hide `data`)
   are handled per-field: a change to the hidden part is marked even when
   a sibling field in the same container is also changing, and no marker
-  is invented when only the visible part changed. This holds exactly
-  while the redactor preserves the container's path shape. A *reshaping*
+  is invented when only the visible part changed. This holds while the
+  redactor preserves the container's path shape. Arrays inside the
+  container are an exception, because original and projected elements can
+  be matched differently. A visible-only change may then also be marked,
+  if the event removed or inserted elements or if the redactor transforms
+  the fields it shows (e.g. hashes them). After a removal or insertion, a
+  hidden change is occasionally missed. A *reshaping*
   redactor (e.g. `(v) => ({ profile: v.profile.name })`) breaks the
   correspondence between source paths and projected paths, so hidden
   changes under a visibly changed projected ancestor are still marked —
@@ -951,13 +919,9 @@ built-ins: as soon as you install a custom pair the default flips to
 `false`, so no foreign pointer ops are appended to your patch format.
 Pass `markRedactedChanges: true` explicitly if your custom format also
 speaks RFC-6901 pointers and you want the markers back. Markers then
-assume the operation order that `defaultDiff` emits (see
-`synthesizeRedactedChangeOps`): per array, the `remove`s first, in
-descending order, then the `add`s in ascending order, and operations
-inside its elements after its `remove`s, at after-array indices. Arrays
-whose `add` / `remove` operations follow another order are compared
-index by index; nested operations that break the rule can give wrong
-or missing markers.
+assume the operation order that `defaultDiff` emits: see
+[`synthesizeRedactedChangeOps`](#synthesizeredactedchangeopspatch-beforesites-aftersites-redactedafter)
+for that order and for what happens when a patch breaks it.
 
 To revert to the built-ins after a swap, pass them explicitly:
 

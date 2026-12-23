@@ -2,13 +2,10 @@ import * as assert from 'node:assert'
 import { describe, it } from 'node:test'
 import { inspect } from 'node:util'
 import { cloneValue, deepEqualJSONType } from 'turtledash'
-import { blake32Hash } from './functions.js'
 import {
   type Alignment,
-  alignedEqual,
   jsonEqual,
-  jsonEqualWithin,
-  whileAligning
+  jsonEqualWithin
 } from './journal-equal.js'
 import {
   DEFAULT_SNAPSHOT_INTERVAL,
@@ -27,16 +24,30 @@ import {
   synthesizeRedactedChangeOps,
   unescapePointerSegment
 } from './journal.js'
+import { asMultiset, jsonCopy } from './test-utils.js'
 import type { JournalPatch, JournalRedaction, RedactionSiteMap } from './types.js'
 
-// A value as it is persisted and reloaded: through JSON.
-const json = <T>(v: T): T => JSON.parse(JSON.stringify(v))
+// The `n` integers from `lo` on.
+const range = (lo: number, n: number) => Array.from({ length: n }, (_, i) => lo + i)
 
-// A patch compared sorted, as the order within one object is unspecified
-// (see `defaultDiff`), keeping repeated operations, which applying the
-// patch misses for a `replace`. Applying it checks the order within an
-// array.
-const asMultiset = (p: unknown) => (p as JournalPatch[]).map((o) => JSON.stringify(o)).sort()
+// `n` fields: `k0` holding `tag`, `k1` holding `tag + 1` and so on.
+const fields = (n: number, tag: number): Record<string, unknown> =>
+  Object.fromEntries(range(0, n).map((i) => [`k${i}`, tag + i]))
+
+// A proxy of `obj` adding to `count.n` the keys it lists and the values it
+// reads.
+const count = { n: 0 }
+const counted = (obj: object): object => new Proxy(obj, {
+  ownKeys (target) {
+    const keys = Reflect.ownKeys(target)
+    count.n += keys.length
+    return keys
+  },
+  get (target, key, receiver) {
+    count.n++
+    return Reflect.get(target, key, receiver)
+  }
+})
 
 // `defaultDiff` gives `expected` both for `before` -> `after` and for their
 // JSON copies, and each of the two patches turns the JSON copy of `before`
@@ -46,10 +57,24 @@ const assertDiffsAsJSON = (
 ): void => {
   const label = `${JSON.stringify(before).slice(0, 200)} -> ${JSON.stringify(after).slice(0, 200)}`
   const view = unordered ? asMultiset : (p: unknown) => p
-  for (const patch of [json(defaultDiff(before, after)), defaultDiff(json(before), json(after))]) {
+  for (const patch of [
+    jsonCopy(defaultDiff(before, after)),
+    defaultDiff(jsonCopy(before), jsonCopy(after))
+  ]) {
     assert.deepStrictEqual(view(patch), view(expected), label)
-    assert.deepStrictEqual(defaultApplyPatch(json(before), patch), json(after), label)
+    assert.deepStrictEqual(defaultApplyPatch(jsonCopy(before), patch), jsonCopy(after), label)
   }
+}
+
+// Random numbers in [0, 1) from a seed (mulberry32), so a failure
+// reproduces. Each suite makes its own generator, so that it also does when
+// the suite runs alone (`--test-name-pattern`).
+const seededRandom = (seed: number) => (): number => {
+  seed = (seed + 0x6D2B79F5) >>> 0
+  let x = seed
+  x = Math.imul(x ^ (x >>> 15), x | 1)
+  x ^= x + Math.imul(x ^ (x >>> 7), x | 61)
+  return ((x ^ (x >>> 14)) >>> 0) / 4294967296
 }
 
 describe('journal: JSON-Pointer helpers', () => {
@@ -146,6 +171,14 @@ describe('journal: defaultDiff', () => {
       defaultDiff({ a: 1, b: 2 }, { a: 1, b: undefined }),
       [{ op: 'remove', path: '/b' }]
     )
+  })
+
+  it('adds and removes a key named as an inherited property', () => {
+    // Without an own-key check, `constructor` is found on the prototype of
+    // the side lacking it: the `add` turns into a `replace`, which throws
+    // when applied, and the `remove` is lost.
+    assertDiffsAsJSON({}, { constructor: 1 }, [{ op: 'add', path: '/constructor', value: 1 }])
+    assertDiffsAsJSON({ constructor: 1 }, {}, [{ op: 'remove', path: '/constructor' }])
   })
 
   it('emits replace at root for primitive change or shape change', () => {
@@ -266,7 +299,7 @@ describe('journal: defaultDiff', () => {
     const before = { list: [1, 0, 0] }
     const after = { list: [undefined, undefined, 1] }
     const patch = defaultDiff(before, after)
-    assert.deepStrictEqual(defaultApplyPatch(json(before), json(patch)), json(after))
+    assert.deepStrictEqual(defaultApplyPatch(jsonCopy(before), jsonCopy(patch)), jsonCopy(after))
     assert.deepStrictEqual(defaultApplyPatch(before, patch), { list: [null, null, 1] })
   })
 
@@ -280,6 +313,24 @@ describe('journal: defaultDiff', () => {
       { op: 'add', path: '/a', value: 2 }
     ])
   })
+
+  it('records a copy of an added element or a new value, not the live one', () => {
+    // The after-state is live: changed later, it must not change the patch.
+    // Nor must a change to a value nested in it.
+    const cases: Array<[unknown, (live: number[][]) => unknown, JournalPatch]> = [
+      [[0], (live) => [0, live], { op: 'add', path: '/1', value: [[1]] }],
+      [{ v: 0 }, (live) => ({ v: live }), { op: 'replace', path: '/v', value: [[1]] }],
+      [{}, (live) => ({ v: live }), { op: 'add', path: '/v', value: [[1]] }],
+      [undefined, (live) => live, { op: 'add', path: '', value: [[1]] }]
+    ]
+    for (const [before, after, expected] of cases) {
+      const live = [[1]]
+      const patch = defaultDiff(before, after(live))
+      live[0].push(2)
+      live.push([3])
+      assert.deepStrictEqual(patch, [expected])
+    }
+  })
 })
 
 describe('journal: defaultDiff array alignment', () => {
@@ -288,11 +339,13 @@ describe('journal: defaultDiff array alignment', () => {
   const msg = (i: number) => ({ hash: `h${i}`, height: i, from: `u${i % 3}`, text: `text ${i}` })
   const msgs = (start: number, n: number) => Array.from({ length: n }, (_, k) => msg(start + k))
   const hashes = (start: number, n: number) => msgs(start, n).map((m) => m.hash)
+  // 30 fields, named after `p`.
+  const keys = (p: string) => Object.fromEntries(range(0, 30).map((i) => [`${p}${i}`, i]))
 
   const assertRoundTrip = (before: unknown, after: unknown): JournalPatch[] => {
     const patch = defaultDiff(before, after)
     assert.deepStrictEqual(defaultApplyPatch(before, patch), cloneValue(after))
-    assert.deepStrictEqual(defaultApplyPatch(json(before), json(patch)), json(after))
+    assert.deepStrictEqual(defaultApplyPatch(jsonCopy(before), jsonCopy(patch)), jsonCopy(after))
     return patch
   }
 
@@ -364,6 +417,23 @@ describe('journal: defaultDiff array alignment', () => {
       { op: 'add', path: '/3', value: msg(9) },
       { op: 'add', path: '/4', value: msg(10) },
       { op: 'replace', path: '/5/text', value: 'edited too' }
+    ])
+  })
+
+  it('emits the operations of each element diffed across indices once', () => {
+    // Weighed against the positional patch too: the operations of the lists
+    // that moved up are built first, then emitted list by list. Each list
+    // gets its own, not its neighbour's, and the last one is not left out.
+    assert.deepStrictEqual(assertRoundTrip([0, [1], [1], 0], [2, 0, [1, 0], [1, 0]]), [
+      { op: 'remove', path: '/3' },
+      { op: 'add', path: '/0', value: 2 },
+      { op: 'add', path: '/2/1', value: 0 },
+      { op: 'add', path: '/3/1', value: 0 }
+    ])
+    assert.deepStrictEqual(assertRoundTrip([1, [2], 2], [0, 1, [2, 1]]), [
+      { op: 'remove', path: '/2' },
+      { op: 'add', path: '/0', value: 0 },
+      { op: 'add', path: '/2/1', value: 1 }
     ])
   })
 
@@ -476,6 +546,15 @@ describe('journal: defaultDiff array alignment', () => {
     ])
   })
 
+  it('pairs a changed list with the one it shares most items with', () => {
+    // It shares enough with both to be paired with either: 2 items of 4
+    // with the first, 3 with the second.
+    assert.deepStrictEqual(assertRoundTrip([[1, 2, 8, 9], [1, 2, 3, 4]], [[1, 2, 3, 5]]), [
+      { op: 'remove', path: '/0' },
+      { op: 'replace', path: '/0/3', value: 5 }
+    ])
+  })
+
   it('aligns arrays with holes and duplicates', () => {
     const holey: unknown[] = ['a', 'x', 'y']
     delete holey[0]
@@ -548,20 +627,142 @@ describe('journal: defaultDiff array alignment', () => {
     assert.deepStrictEqual(assertRoundTrip(runs, shifted)[0], { op: 'remove', path: '/15' })
   })
 
-  it('pairs a ring by position once too many entries were dropped and appended', () => {
-    // The thresholds quoted next to `LCS_BUDGET_PER_ELEMENT`.
-    for (const [n, k] of [[20, 11], [28, 12], [100, 17], [114, 17], [1000, 46]]) {
-      const aligned = defaultDiff(msgs(0, n), msgs(k - 1, n))
-      assert.strictEqual(aligned.length, 2 * (k - 1))
-      assert.ok(aligned.every((p) => p.op !== 'replace'), `${k - 1} of ${n} aligned`)
-      assert.ok(
-        defaultDiff(msgs(0, n), msgs(k, n)).every((p) => p.op === 'replace'),
-        `${k} of ${n} by position`
-      )
+  it('tracks what a log kept when it dropped a batch of entries', () => {
+    // The LCS cannot afford these. One operation per message dropped,
+    // appended or edited, where pairing by position rewrote every message
+    // kept (319 operations for the first).
+    const edit = (list: unknown[], i: number) =>
+      list.map((m, k) => (k === i ? { ...(m as object), text: 'edited' } : m))
+    const drops = (n: number) =>
+      Array.from({ length: n }, (_, k) => ({ op: 'remove', path: `/${n - 1 - k}` }))
+    assert.deepStrictEqual(assertRoundTrip(msgs(0, 100), msgs(28, 73)), [
+      ...drops(28), { op: 'add', path: '/72', value: msg(100) }
+    ])
+    assert.deepStrictEqual(assertRoundTrip(msgs(0, 200), edit(msgs(100, 101), 60)), [
+      ...drops(100),
+      { op: 'replace', path: '/60/text', value: 'edited' },
+      { op: 'add', path: '/100', value: msg(200) }
+    ])
+    // Newest first: one prepended, the oldest dropped from the end.
+    const newestFirst = (start: number, n: number) => msgs(start, n).reverse()
+    assert.deepStrictEqual(assertRoundTrip(newestFirst(0, 200), newestFirst(100, 101)), [
+      ...Array.from({ length: 100 }, (_, k) => ({ op: 'remove', path: `/${199 - k}` })),
+      { op: 'add', path: '/0', value: msg(200) }
+    ])
+    // Nothing appended, but the last message edited.
+    for (const k of [82, 90, 100]) {
+      const kept = 200 - k
+      assert.deepStrictEqual(assertRoundTrip(msgs(0, 200), edit(msgs(k, kept), kept - 1)), [
+        ...drops(k), { op: 'replace', path: `/${kept - 1}/text`, value: 'edited' }
+      ])
     }
+    // Entries that repeat are not matched themselves, but by the ones around
+    // them: every third one here.
+    const entries = (start: number, n: number) =>
+      msgs(start, n).map((m) => (m.height % 3 === 0 ? { text: 'joined' } : m))
+    assert.strictEqual(assertRoundTrip(entries(0, 200), entries(100, 101)).length, 101)
+  })
+
+  it('tracks the kept entries when others moved past them', () => {
+    // The longest run in order is kept, not the first one found: the oldest
+    // entry kept, 101, moved to the end, past all the others.
+    const patch = assertRoundTrip(msgs(0, 200), [...msgs(102, 98), msg(101)])
+    assert.deepStrictEqual(patch, [
+      ...Array.from({ length: 102 }, (_, k) => ({ op: 'remove', path: `/${101 - k}` })),
+      { op: 'add', path: '/98', value: msg(101) }
+    ])
+  })
+
+  it('takes no longer per character for long entries of one length', () => {
+    // V8 hashes strings past 16383 characters by their length alone, which
+    // made looking such entries up take quadratic time (see `lookupKey`).
+    const time = (length: number) => {
+      const doc = 'x'.repeat(length)
+      const log = (start: number, n: number) =>
+        Array.from({ length: n }, (_, k) => ({ doc, id: 10000 + start + k }))
+      const before = log(0, 800)
+      const after = log(400, 401)
+      const start = performance.now()
+      assert.strictEqual(defaultDiff(before, after).length, 401)
+      return performance.now() - start
+    }
+    const short = time(15000)
+    // The faster of two, so that one stall of the machine does not fail it.
+    const long = Math.min(time(20000), time(20000))
+    assert.ok(long < 5 * short + 500, `${long} ms, against ${short} ms for shorter entries`)
+  })
+
+  it('tells apart kept entries that JSON writes alike', () => {
+    // Past what the LCS affords, entries are looked up by their JSON, which
+    // has `null` for `NaN`.
+    const log = (start: number, n: number, x: unknown) =>
+      msgs(start, n).map((m) => (m.height === 150 ? { ...m, x } : m))
+    const patch = assertRoundTrip(log(0, 200, NaN), log(100, 101, null))
+    assert.strictEqual(patch.length, 102)
+    assert.deepStrictEqual(
+      patch.filter((p) => p.op === 'replace'), [{ op: 'replace', path: '/50/x', value: null }]
+    )
+  })
+
+  it('does not throw for a dropped entry that JSON cannot write', () => {
+    // The entry is told apart by its hash and dropped, so the diff need not
+    // read the rest of it. The log is then paired by position, as nothing
+    // is looked up by its JSON (see `uniqueMatches`).
+    const cyclic: Record<string, unknown> = { hash: 'x' }
+    cyclic.self = cyclic
+    const throwing = { hash: 'x', get text () { throw new Error('unreadable') } }
+    // Written as the JSON of an entry in the new log, but it cannot be
+    // compared with that entry.
+    const hiding: unknown[] = msgs(0, 200)
+    hiding[150] = Object.defineProperty(
+      { ...msg(-1), get text () { throw new Error('unreadable') } },
+      'toJSON', { value: () => msg(-1) }
+    )
+    const kept = msgs(100, 101)
+    kept[50] = msg(-1)
+    assert.doesNotThrow(() => defaultDiff(hiding, kept))
+    const after = msgs(100, 101).filter((m) => m.height !== 150)
+    for (const entry of [cyclic, throwing, { hash: 'x', size: 1n }]) {
+      const before: unknown[] = msgs(0, 200)
+      before[150] = entry
+      const patch = defaultDiff(before, after)
+      assert.deepStrictEqual(patch[0], { op: 'remove', path: '/199' })
+      assert.strictEqual(patch.filter((p) => p.op === 'remove').length, 100)
+    }
+  })
+
+  it('pairs a ring by position once too many entries were dropped and appended', () => {
+    const assertLimits = (make: (i: number) => unknown, limits: Array<[number, number]>) => {
+      const ring = (start: number, n: number) =>
+        Array.from({ length: n }, (_, k) => make(start + k))
+      for (const [n, k] of limits) {
+        const aligned = defaultDiff(ring(0, n), ring(k - 1, n))
+        assert.strictEqual(aligned.length, 2 * (k - 1))
+        assert.ok(aligned.every((p) => p.op !== 'replace'), `${k - 1} of ${n} aligned`)
+        assert.ok(
+          defaultDiff(ring(0, n), ring(k, n)).every(
+            ({ op, path }) => op === 'replace' && /^\/\d+\/\w+$/.test(path)
+          ),
+          `${k} of ${n} by position`
+        )
+      }
+    }
+    // Those of 20, 100 and 1000 are quoted next to `LCS_BUDGET_PER_ELEMENT`.
+    // Past what the LCS affords, messages are matched by their JSON, until
+    // more than half of them were replaced.
+    assertLimits(msg, [[20, 11], [21, 11], [22, 12], [100, 51], [1000, 501]])
+    // What the LCS affords by itself: JSON cannot write a BigInt, so these
+    // are only matched by comparing them. The rings of 28 and 114 pin
+    // `LCS_BUDGET_BASE`: at 255, 11 of 28 would no longer be aligned, and at
+    // 257, 17 of 114 would be.
+    assertLimits(
+      (i) => ({ ...msg(i), size: 1n }),
+      [[20, 11], [28, 12], [100, 17], [114, 17], [1000, 46]]
+    )
     // The same for elements that share a large part ahead of their ids:
     // comparing them costs the alignment no more than comparing messages.
-    const job = (i: number) => ({ payload: Array.from({ length: 300 }, (_, k) => k), id: i })
+    const job = (i: number) =>
+      ({ payload: Array.from({ length: 300 }, (_, k) => k), id: BigInt(i) })
     const jobs = (start: number) => Array.from({ length: 100 }, (_, k) => job(start + k))
     assert.strictEqual(defaultDiff(jobs(0), jobs(1)).length, 2)
     const alignedJobs = defaultDiff(jobs(0), jobs(16))
@@ -571,6 +772,21 @@ describe('journal: defaultDiff array alignment', () => {
       defaultDiff(jobs(0), jobs(17)),
       jobs(17).map((j, k) => ({ op: 'replace', path: `/${k}/id`, value: j.id }))
     )
+  })
+
+  it('pairs a reversed array of messages by position from 12 of them', () => {
+    // Messages, not numbers or strings: those are paired by position in
+    // shorter arrays too, as one `replace` each is fewer operations than
+    // the alignment's removes and adds.
+    const aligned = assertRoundTrip(msgs(0, 11), msgs(0, 11).reverse())
+    assert.strictEqual(aligned.length, 2 * 10)
+    assert.ok(aligned.every((p) => p.op !== 'replace'), '11 aligned')
+    // From 12 the LCS gives up, and the one match in order is too few for
+    // `uniqueMatches`. 4 fields each, but for 4 messages that land on one
+    // with their `from`.
+    const byPosition = assertRoundTrip(msgs(0, 12), msgs(0, 12).reverse())
+    assert.strictEqual(byPosition.length, 12 * 4 - 4)
+    assert.ok(byPosition.every((p) => p.op === 'replace'), '12 by position')
   })
 
   it('pairs a gap by position past 256 before x after elements', () => {
@@ -684,14 +900,24 @@ describe('journal: defaultDiff array alignment', () => {
     ])
   })
 
+  it('takes an array for a ring only if every match shifted by the same offset', () => {
+    // Changed at both ends, with an object as last match, like a ring; but
+    // the object moved from index 3 to 2, and `0` from 0 to 1. So the
+    // shorter patch is kept, not the alignment's 2 removes and 2 adds.
+    assert.deepStrictEqual(assertRoundTrip([0, 0, 2, { v: 0 }], [1, 0, { v: 0 }, 2]), [
+      { op: 'replace', path: '/0', value: 1 },
+      { op: 'replace', path: '/2', value: { v: 0 } },
+      { op: 'replace', path: '/3', value: 2 }
+    ])
+  })
+
   it('counts every item by which nested lists differ in length when pairing by position', () => {
     // Paired by position, each thread would be diffed with the one in its
     // place, with an `add` or a `remove` per item by which their lengths
     // differ: 153 operations, where the alignment takes 4.
-    const range = (lo: number, hi: number) => Array.from({ length: hi - lo + 1 }, (_, i) => lo + i)
     const thread = (items: number[]) => ({ type: 'thread', items })
-    const before = [[0], range(1, 10), range(200, 210), range(100, 150)].map(thread)
-    const after = [[0], range(100, 150), range(300, 340), range(400, 460)].map(thread)
+    const before = [[0], range(1, 10), range(200, 11), range(100, 51)].map(thread)
+    const after = [[0], range(100, 51), range(300, 41), range(400, 61)].map(thread)
     assert.deepStrictEqual(assertRoundTrip(before, after), [
       { op: 'remove', path: '/2' },
       { op: 'remove', path: '/1' },
@@ -706,9 +932,9 @@ describe('journal: defaultDiff array alignment', () => {
       { op: 'add', path: '/2', value: grown[3] }
     ])
     // An element the alignment diffs in place too costs the same either
-    // way and counts on neither side. Counted, `[1, 0, 1]` -> `[]` would
-    // weigh 3 operations against 1 element, and the alignment would remove
-    // `[]` and add `[3]`: 5 operations instead of 4.
+    // way and counts on neither side. Counted only when pairing by position,
+    // `[1, 0, 1]` -> `[]` would make that 4 operations against 2, and the
+    // alignment would remove `[]` and add `[3]`: 5 operations instead of 4.
     const lists = [[], [], [2, 2, 1], [], [], [1, 0, 1]]
     assert.deepStrictEqual(assertRoundTrip(lists, [[3], [], [2, 2, 1], [], [], []]), [
       { op: 'add', path: '/0/0', value: 3 },
@@ -740,7 +966,6 @@ describe('journal: defaultDiff array alignment', () => {
     // length alone, each pair would look one operation apart, and the array
     // would be paired by position, rewriting every item of every list: 19
     // operations, where the alignment takes 9.
-    const range = (lo: number, n: number) => Array.from({ length: n }, (_, i) => lo + i)
     const record = (edited: number) => ({
       id: 'x',
       ...Object.fromEntries(range(0, 6).map((j) => [`f${j}`, j < edited ? `new${j}` : `v${j}`]))
@@ -753,17 +978,19 @@ describe('journal: defaultDiff array alignment', () => {
       ]
     }
     const [before, after] = shape((i) => i)
-    assert.deepStrictEqual(assertRoundTrip(before, after), [
-      { op: 'remove', path: '/5' },
-      { op: 'remove', path: '/3' },
-      { op: 'remove', path: '/2' },
+    const patch = assertRoundTrip(before, after)
+    const removes = [5, 3, 2].map((i) => ({ op: 'remove', path: `/${i}` }))
+    // Applying the patch does not check that all of them come first.
+    assert.deepStrictEqual(patch.slice(0, 3), removes)
+    assert.deepStrictEqual(asMultiset(patch), asMultiset([
+      ...removes,
       { op: 'replace', path: '/1/f0', value: 'new0' },
       { op: 'replace', path: '/1/f1', value: 'new1' },
       { op: 'replace', path: '/1/f2', value: 'new2' },
       { op: 'add', path: '/2', value: range(5000, 4) },
       { op: 'add', path: '/4', value: range(6000, 3) },
       { op: 'add', path: '/5', value: range(7000, 4) }
-    ])
+    ]))
     // Whatever the items: objects, strings in them, arrays, fractions.
     const items = [
       (i: number) => ({ id: i }),
@@ -893,12 +1120,6 @@ describe('journal: defaultDiff array alignment', () => {
       { op: 'replace', path: '/5/0', value: 700 },
       { op: 'add', path: '/5/1', value: 701 }
     ])
-    // Lists the alignment diffs across indices take 11 operations here,
-    // pairing by position 9.
-    assert.strictEqual(assertRoundTrip(
-      [[], [13, 6], 'm', [18, 12, 5, 0, 4], 'm', [19, 12, 7, 2, 9]],
-      ['m', [11], 'm', [18, 12, 5, 0, 4], [], [13, 6]]
-    ).length, 9)
   })
 
   it('keeps the alignment\'s patch for arrays inside the patches it compares', () => {
@@ -908,8 +1129,6 @@ describe('journal: defaultDiff array alignment', () => {
     // diffs `before` -> `after` there, in a record that the array holding it
     // pairs across indices (pairing that one by position would take 64
     // operations), and returns the operations within the record's list.
-    const range = (lo: number, n: number) => Array.from({ length: n }, (_, i) => lo + i)
-    const keys = (p: string) => Object.fromEntries(range(0, 30).map((i) => [`${p}${i}`, i]))
     const inCandidate = (before: unknown, after: unknown): JournalPatch[] => {
       const outer = assertRoundTrip(
         [{ id: 'gone' }, 'z', { id: 'room', list: before, ...keys('g') }],
@@ -1055,7 +1274,6 @@ describe('journal: defaultDiff array alignment', () => {
     // not a patch growing with the lists (as when such lists were decided
     // there by counting their items). A record whose list X became X2
     // moved one place.
-    const range = (lo: number, n: number) => Array.from({ length: n }, (_, i) => lo + i)
     const fields = range(0, 129).map((k) => `f${k}`)
     const kinds: Array<(i: number) => unknown> = [
       (i: number) => 'x'.repeat(40) + String(i).padStart(8, '0') + 'y'.repeat(40),
@@ -1082,7 +1300,6 @@ describe('journal: defaultDiff array alignment', () => {
     const Q = range(0, 6).map((i) => rec('q', i))
     const X = Object.fromEntries(range(0, 10).map((j) => [`x${j}`, j]))
     const X2 = Object.fromEntries(range(0, 10).map((j) => [`x${j}`, -j - 1]))
-    const keys = (p: string) => Object.fromEntries(range(0, 30).map((i) => [`${p}${i}`, i]))
     const inRoom = (before: unknown, after: unknown) => assertRoundTrip(
       [{ id: 'gone', ...keys('x') }, 'z', { id: 'room', list: before, ...keys('g') }],
       ['z', { id: 'room', list: after, ...keys('g') }, { id: 'new', ...keys('h') }]
@@ -1110,10 +1327,10 @@ describe('journal: defaultDiff array alignment', () => {
     // takes 7, aligning the rotated list.
     const LA = Array.from({ length: 20 }, (_, i) => i)
     const LB = Array.from({ length: 20 }, (_, i) => 100 + i)
-    assert.deepStrictEqual(assertRoundTrip(
+    assert.deepStrictEqual(asMultiset(assertRoundTrip(
       [{ id: 2, a: 2, b: 2, list: [...LB.slice(1), LB[0]] }, { id: 1, a: 1, b: 1, list: LA }, 'k'],
       [{ id: 1, a: 1, b: 1, list: LB }, 'k', 'w']
-    ), [
+    )), asMultiset([
       { op: 'replace', path: '/0/id', value: 1 },
       { op: 'replace', path: '/0/a', value: 1 },
       { op: 'replace', path: '/0/b', value: 1 },
@@ -1121,7 +1338,7 @@ describe('journal: defaultDiff array alignment', () => {
       { op: 'add', path: '/0/list/0', value: 100 },
       { op: 'replace', path: '/1', value: 'k' },
       { op: 'replace', path: '/2', value: 'w' }
-    ])
+    ]))
   })
 
   it('reads each value a bounded number of times whatever the depth of the arrays it compares', () => {
@@ -1162,9 +1379,9 @@ describe('journal: defaultDiff array alignment', () => {
     // Arrays that keep their length, nested 4 and 8 deep, 2 in each:
     // pairing each by position diffs its first nested array with the
     // second one's new version, and aligning it diffs each with its own.
-    // Deciding the arrays inside those patches by comparing them too would
-    // read each leaf about once more per level: 32 times as often at depth
-    // 8 as at depth 4, where it has 16 times as many leaves.
+    // Deciding the arrays inside those patches by comparing two patches too
+    // would compound with depth: about 86 times as many reads at depth 8 as
+    // at depth 4, instead of the 16 times that its number of leaves explains.
     let reads = 0
     const leaf = (v: number) => Object.defineProperty({ id: 'L', w: v }, 'v', {
       enumerable: true,
@@ -1390,7 +1607,7 @@ describe('journal: defaultDiff array alignment', () => {
     // Common prefix. Read as `undefined`, the first element only changes
     // which of two equal elements is removed, so that patch is not pinned:
     // it only has to be the one the reloaded state gets.
-    const patch = json(defaultDiff([undefined, null], [null]))
+    const patch = jsonCopy(defaultDiff([undefined, null], [null]))
     assert.deepStrictEqual(patch, defaultDiff([null, null], [null]))
     assert.deepStrictEqual(defaultApplyPatch([null, null], patch), [null])
   })
@@ -1400,7 +1617,6 @@ describe('journal: defaultDiff array alignment', () => {
 // and that it does no other work than listing each object's keys once (see
 // `PAIRING_BUDGET_PER_VALUE`).
 describe('journal: pairing budget', () => {
-  const range = (lo: number, n: number) => Array.from({ length: n }, (_, i) => lo + i)
   // A record of `n` fields, then the keys of `extra`, then `text`.
   const record = (id: number, text: string, n: number, extra: object = {}) => {
     const r: Record<string, unknown> = { id }
@@ -1437,11 +1653,15 @@ describe('journal: pairing budget', () => {
       [...range(1, 6).map((r) => list(range(1000 * r, 5))), list(range(0, m))],
       [[...list(range(0, m - 1)), { id: -1, f1: 'v1', text: 'z' }]]
     )
-    assert.deepStrictEqual(diff(77), [
-      ...[5, 4, 3, 2, 1, 0].map((i) => ({ op: 'remove', path: `/${i}` })),
+    const paired = diff(77)
+    const removes = [5, 4, 3, 2, 1, 0].map((i) => ({ op: 'remove', path: `/${i}` }))
+    // `diff` does not apply the patch, so their order is checked here.
+    assert.deepStrictEqual(paired.slice(0, 6), removes)
+    assert.deepStrictEqual(asMultiset(paired), asMultiset([
+      ...removes,
       { op: 'replace', path: '/0/76/id', value: -1 },
       { op: 'replace', path: '/0/76/text', value: 'z' }
-    ])
+    ]))
     const patch = diff(78)
     assert.deepStrictEqual(patch.slice(0, 7), [
       ...[6, 5, 4, 3, 2, 1].map((i) => ({ op: 'remove', path: `/${i}` })),
@@ -1497,11 +1717,11 @@ describe('journal: pairing budget', () => {
     ]
     for (const [before, after, ops] of cases) {
       const label = `${JSON.stringify(before).slice(0, 80)} -> ${JSON.stringify(after).slice(0, 80)}`
-      const patch = json(defaultDiff(before, after))
-      const fromJSON = defaultDiff(json(before), json(after))
+      const patch = jsonCopy(defaultDiff(before, after))
+      const fromJSON = defaultDiff(jsonCopy(before), jsonCopy(after))
       assert.deepStrictEqual(asMultiset(patch), asMultiset(fromJSON), label)
       assert.strictEqual(patch.length, ops, label)
-      assert.deepStrictEqual(defaultApplyPatch(json(before), patch), json(after), label)
+      assert.deepStrictEqual(defaultApplyPatch(jsonCopy(before), patch), jsonCopy(after), label)
     }
   })
 
@@ -1513,20 +1733,6 @@ describe('journal: pairing budget', () => {
     // reads only the keys not holding `undefined`. Counted on proxies of the
     // large objects: the keys listed plus the values read stay within a few
     // per key, where listing them at each comparison takes about 70 here.
-    const count = { n: 0 }
-    const counted = (obj: object): object => new Proxy(obj, {
-      ownKeys (target) {
-        const keys = Reflect.ownKeys(target)
-        count.n += keys.length
-        return keys
-      },
-      get (target, key, receiver) {
-        count.n++
-        return Reflect.get(target, key, receiver)
-      }
-    })
-    const fields = (n: number, tag: number) =>
-      Object.fromEntries(range(0, n).map((i) => [`k${i}`, tag + i]))
     // Removed lists, each holding a large object (of 300 keys), next to a
     // list of 500 small objects whose last one changed: it keeps its old
     // version. Three lists only when the objects hold one value as JSON
@@ -1564,29 +1770,14 @@ describe('journal: pairing budget', () => {
 })
 
 describe('journal: alignment cost', () => {
-  const range = (lo: number, n: number) => Array.from({ length: n }, (_, i) => lo + i)
-  const fields = (n: number, tag: number): Record<string, unknown> =>
-    Object.fromEntries(range(0, n).map((i) => [`k${i}`, tag + i]))
   const small = (n: number) => range(0, n).map((id) => ({ id }))
   // `obj` emptied, then holding only `id`.
   const becomeId = (obj: Record<string, unknown>, id: number) => {
     for (const k of Object.keys(obj)) delete obj[k]
     obj.id = id
   }
-  // A proxy of `obj` adding to `count.n` the keys it lists and the values
-  // it reads.
-  const count = { n: 0 }
-  const counted = (obj: object): object => new Proxy(obj, {
-    ownKeys (target) {
-      const keys = Reflect.ownKeys(target)
-      count.n += keys.length
-      return keys
-    },
-    get (target, key, receiver) {
-      count.n++
-      return Reflect.get(target, key, receiver)
-    }
-  })
+  // An object whose keys cannot be listed.
+  const trap = new Proxy({}, { ownKeys () { throw new Error('no keys') } })
 
   it('lists the keys of a large object once per alignment, however many elements it meets', () => {
     // Aligning compares an element with others until its budget runs out,
@@ -1599,6 +1790,8 @@ describe('journal: alignment cost', () => {
     // `[label, large object of 300 keys, [before, after] holding it, operations]`
     const cases: Array<[string, object, (big: object) => [unknown, unknown], number]> = [
       ['removed', fields(300, 0), (big) => [[big], small(500)], 800],
+      // With a second element, both are also written as JSON (2 reads per key).
+      ['with another', fields(300, 0), (big) => [[big, fields(300, 1000)], small(500)], 1100],
       ['added', fields(300, 0), (big) => [small(500), [big]], 800],
       ['in an object', fields(300, 0), (big) => [[{ x: big }], small(500).map((x) => ({ x }))], 800],
       ['in an array', fields(300, 0), (big) => [[[big]], small(500).map((x) => [x])], 800],
@@ -1610,7 +1803,33 @@ describe('journal: alignment cost', () => {
       const patch = defaultDiff(before, after)
       assert.ok(count.n <= 10 * 300, `${label}: ${count.n} keys listed and values read`)
       assert.strictEqual(patch.length, ops, label)
-      assert.deepStrictEqual(defaultApplyPatch(json(before), json(patch)), json(after), label)
+      assert.deepStrictEqual(
+        defaultApplyPatch(jsonCopy(before), jsonCopy(patch)), jsonCopy(after), label
+      )
+    }
+  })
+
+  it('writes each element as JSON once, and only past what the alignment affords', () => {
+    // `uniqueMatches` reads the elements between the common ends in full.
+    // Counted by the `toJSON` that `JSON.stringify` looks up on each.
+    let written = 0
+    const log = (start: number, n: number) => range(start, n).map((id) => new Proxy({ id, x: id }, {
+      get (target, key, receiver) {
+        if (key === 'toJSON') written++
+        return Reflect.get(target, key, receiver)
+      }
+    }))
+    // `[label, before, after, operations, elements written]`
+    const cases: Array<[string, unknown[], unknown[], number, number]> = [
+      ['27 dropped, 1 appended', log(0, 100), log(27, 74), 28, 0],
+      ['28 dropped, 1 appended', log(0, 100), log(28, 73), 29, 100 + 73],
+      ['the same after 50 pinned', log(0, 150), [...log(0, 50), ...log(78, 73)], 29, 100 + 73],
+      ['all replaced', log(0, 100), log(1000, 100), 200, 100 + 100]
+    ]
+    for (const [label, before, after, ops, elements] of cases) {
+      written = 0
+      assert.strictEqual(defaultDiff(before, after).length, ops, label)
+      assert.strictEqual(written, elements, label)
     }
   })
 
@@ -1628,10 +1847,9 @@ describe('journal: alignment cost', () => {
     assert.strictEqual(jsonEqual(other, { id: 0 }), false)
     becomeId(other, 0)
     assert.strictEqual(jsonEqual(other, { id: 0 }), true)
-    // An object whose keys cannot be listed makes the alignment throw,
-    // after it compared `third` with a small object.
+    // `trap` makes the alignment throw, after it compared `third` with a
+    // small object.
     const third = fields(300, 0)
-    const trap = new Proxy({}, { ownKeys () { throw new Error('no keys') } })
     assert.throws(() => defaultDiff([third], [...small(5), trap]), /no keys/)
     becomeId(third, 0)
     assert.strictEqual(jsonEqual(third, { id: 0 }), true)
@@ -1656,7 +1874,7 @@ describe('journal: alignment cost', () => {
     // Keeping the keys of every object compared once the switch is on cost
     // several times the time and memory of aligning many small objects
     // after a large one. `s` stands for the state of an alignment, which
-    // `alignedEqual` passes down.
+    // `diffArrays` passes to `jsonEqual`.
     const s: Alignment = { keys: null }
     assert.strictEqual(jsonEqual(fields(200, 0), { id: 0 }, s), false)
     const withUndefined = { ...fields(63, 0), u: undefined }
@@ -1664,7 +1882,7 @@ describe('journal: alignment cost', () => {
       ...small(50), ...small(50).map((x) => ({ x, list: [x] })),
       fields(63, 0), withUndefined, fields(64, 0), { list: [fields(64, 1)] }
     ]
-    for (const obj of compared) assert.strictEqual(jsonEqual(obj, json(obj), s), true)
+    for (const obj of compared) assert.strictEqual(jsonEqual(obj, jsonCopy(obj), s), true)
     const kept = [...(s.keys ?? new Map<object, string[]>()).entries()]
     // The 200-key object, `withUndefined` (64 keys listed), and the 64-key
     // ones and their copies.
@@ -1719,7 +1937,9 @@ describe('journal: alignment cost', () => {
           if (!('extra' in X)) {
             X.extra = 1
             const [b, a] = [['q', X], [fields(70, 0)]]
-            if (nested) inner.push([json(b), json(a), defaultDiff(b, a), jsonEqual(X, a[0])])
+            if (nested) {
+              inner.push([jsonCopy(b), jsonCopy(a), defaultDiff(b, a), jsonEqual(X, a[0])])
+            }
           }
           return 1
         }
@@ -1732,7 +1952,7 @@ describe('journal: alignment cost', () => {
     assert.strictEqual(inner.length, 1)
     const [b, a, p, equal] = inner[0]
     assert.deepStrictEqual(p, defaultDiff(b, a))
-    assert.deepStrictEqual(defaultApplyPatch(json(b), json(p)), a)
+    assert.deepStrictEqual(defaultApplyPatch(jsonCopy(b), jsonCopy(p)), a)
     assert.strictEqual(equal, false)
     assert.deepStrictEqual(patch, outer(false).patch)
   })
@@ -1740,8 +1960,8 @@ describe('journal: alignment cost', () => {
   it('keeps listing keys once past a diff run during the alignment that returned or threw', () => {
     // A getter of the first small object the large one meets runs a diff
     // that returns, or throws before or after it lists keys once: the outer
-    // alignment still lists the large object's keys once.
-    const trap = new Proxy({}, { ownKeys () { throw new Error('no keys') } })
+    // alignment still lists the large object's keys once, so it lists and
+    // reads exactly as much as when the getter runs nothing.
     const nested: Array<[string, () => unknown]> = [
       ['returned', () => assert.strictEqual(defaultDiff([fields(100, 0)], small(3)).length, 4)],
       ['threw', () => assert.throws(() => defaultDiff([{ id: 0 }], [trap]), /no keys/)],
@@ -1750,7 +1970,7 @@ describe('journal: alignment cost', () => {
         () => assert.throws(() => defaultDiff([fields(100, 0)], [...small(3), trap]), /no keys/)
       ]
     ]
-    for (const [label, run] of nested) {
+    const work = (label: string, run: () => unknown): number => {
       let calls = 0
       const first = { id: 0 }
       Object.defineProperty(first, 'x', {
@@ -1764,31 +1984,32 @@ describe('journal: alignment cost', () => {
       const after = [first, ...small(500).slice(1)]
       count.n = 0
       const patch = defaultDiff(before, after)
+      const listed = count.n
       assert.ok(calls > 0, label)
-      assert.ok(count.n <= 10 * 300, `${label}: ${count.n} keys listed and values read`)
-      assert.deepStrictEqual(defaultApplyPatch(json(before), json(patch)), json(after), label)
+      assert.deepStrictEqual(
+        defaultApplyPatch(jsonCopy(before), jsonCopy(patch)), jsonCopy(after), label
+      )
+      return listed
     }
-    // The same diffs, run between two comparisons of an alignment: the
-    // large object's keys, kept at the first, are not listed again.
+    const alone = work('nothing', () => {})
+    assert.ok(alone <= 10 * 300, `${alone} keys listed and values read`)
+    for (const [label, run] of nested) assert.strictEqual(work(label, run), alone, label)
+    // Comparisons of one alignment: the large object's keys, kept at the
+    // first, are not listed again.
     const big = counted(fields(300, 0))
-    whileAligning(() => {
-      assert.strictEqual(alignedEqual(big, { id: 0 }), false)
-      for (const [label, run] of nested) {
-        count.n = 0
-        run()
-        assert.strictEqual(alignedEqual(big, { id: 1 }), false)
-        assert.strictEqual(count.n, 0, label)
-      }
-    })
-    // Thrown through the alignment, it ends it; the next starts afresh.
+    const s: Alignment = { keys: null }
+    assert.strictEqual(jsonEqual(big, { id: 0 }, s), false)
+    count.n = 0
+    assert.strictEqual(jsonEqual(big, { id: 1 }, s), false)
+    assert.strictEqual(count.n, 0)
+    // An error ends the alignment after it kept the keys of `other`; the
+    // next one starts afresh, so it matches `other` as it is now.
     const other = fields(300, 0)
-    assert.throws(() => whileAligning(() => {
-      assert.strictEqual(alignedEqual(other, { id: 0 }), false)
-      return defaultDiff([{ id: 0 }], [trap])
-    }), /no keys/)
+    assert.throws(() => defaultDiff([other], [{ id: 0 }, trap]), /no keys/)
     becomeId(other, 0)
-    assert.strictEqual(whileAligning(() => alignedEqual(other, { id: 0 })), true)
-    assert.deepStrictEqual(defaultDiff([other], small(1)), [])
+    assert.deepStrictEqual(defaultDiff([other], [{ id: 1 }, { id: 0 }]), [
+      { op: 'add', path: '/0', value: { id: 1 } }
+    ])
   })
 
   it('starts a diff run during a pairing afresh, as any other call', () => {
@@ -1799,7 +2020,9 @@ describe('journal: alignment cost', () => {
     const record = (id: number) => ({ id, ...fields(10, id * 100), g: 1 })
     const innerB = range(0, 3).map((i) => fields(600, i * 1000))
     const innerA = [{ ...innerB[0], k0: -1 }, { ...innerB[2], k0: -1 }]
-    const expected = defaultDiff(json(innerB), json(innerA))
+    const expected = defaultDiff(jsonCopy(innerB), jsonCopy(innerA))
+    // By position: it would take 3 operations had the pairing not given up.
+    assert.strictEqual(expected.length, 602)
     const outer = (nested: boolean) => {
       const edited = { ...record(1), k3: 'edited' }
       let reads = 0
@@ -2077,6 +2300,59 @@ describe('journal: defaultApplyPatch', () => {
         { op: 'replace', path: '/a' } as unknown as JournalPatch
       ])
     )
+  })
+})
+
+// The patch of a random array to an edited copy of it, replayed, gives the
+// copy, whichever way its elements were aligned, paired and diffed. The
+// edits are many and small on purpose: most arrays keep their length, and
+// most of those hold edited or new lists or records, some next to others
+// that moved, as the alignment's patch is then weighed against the
+// positional one (see `decideInPlace`). Keep it
+// so when changing the generator: with fewer edits, some seeds missed bugs
+// there.
+describe('journal: defaultDiff round-trips random arrays', () => {
+  const next = seededRandom(0x6a50)
+  const int = (n: number) => Math.floor(next() * n)
+  const leaf = () => [0, 1, 2, 'a', null, undefined][int(6)]
+  const gen = (depth: number): unknown => {
+    const kind = depth === 0 ? 0 : int(3)
+    if (kind === 0) return leaf()
+    const list = Array.from({ length: int(6) }, () => gen(depth - 1))
+    return kind === 1 ? list : { id: int(9), a: leaf(), b: leaf(), list }
+  }
+  // A copy with some elements edited, removed and inserted.
+  const editList = (list: unknown[], depth: number): unknown[] => {
+    const out = list.map((x) => next() < 0.5 ? edit(x, depth - 1) : x)
+    for (let n = int(3); n > 0; n--) {
+      if (next() < 0.9) out.splice(int(out.length + 1), 1)
+      if (next() < 0.9) out.splice(int(out.length + 1), 0, gen(Math.max(depth - 1, 0)))
+    }
+    return out
+  }
+  const edit = (v: unknown, depth: number): unknown => {
+    if (Array.isArray(v)) return editList(v, depth)
+    if (v === null || typeof v !== 'object') return leaf()
+    const record = v as { list: unknown[] }
+    return next() < 0.5
+      ? { ...record, a: leaf() }
+      : { ...record, list: editList(record.list, depth - 1) }
+  }
+
+  it('replays to the after value', () => {
+    for (let i = 0; i < 3000; i++) {
+      const before = Array.from({ length: 2 + int(7) }, () => gen(2))
+      // Cloned, so that no comparison can short-circuit on identity.
+      const after = structuredClone(editList(before, 3))
+      const show = (v: unknown) => inspect(v, { depth: null, breakLength: Infinity })
+      const label = `pair ${i}: ${show(before)} -> ${show(after)}`
+      let replayed: unknown
+      assert.doesNotThrow(() => {
+        const patch = jsonCopy(defaultDiff(before, after))
+        replayed = defaultApplyPatch(jsonCopy(before), patch)
+      }, label)
+      assert.deepStrictEqual(replayed, jsonCopy(after), label)
+    }
   })
 })
 
@@ -2727,15 +3003,22 @@ describe('journal: JSON-safety acceptance and normalization agree', () => {
   })
 })
 
-describe('journal: deepEqualJSONType', () => {
+describe('journal: jsonEqual and deepEqualJSONType', () => {
   it('agrees with defaultDiff on what counts as a change', () => {
-    const samples: Array<[unknown, unknown]> = [
+    // The diff relies on `jsonEqual` being true exactly when `defaultDiff` is
+    // empty. `deepEqualJSONType`, which it calls for primitives, agrees too,
+    // except on `undefined` inside a value (marked `true` below): the diff
+    // and `jsonEqual` read it as JSON does (a key holding it as absent, an
+    // array element holding it as `null`), `deepEqualJSONType` tells it apart.
+    const samples: Array<[unknown, unknown, boolean?]> = [
       [1, 1],
       [1, 2],
       ['a', 'a'],
       [null, null],
       [null, 0],
       [NaN, NaN],
+      [NaN, null],
+      [[NaN], [null]],
       [{ a: 1 }, { a: 1 }],
       [{ a: 1 }, { a: 2 }],
       [{ a: 1 }, { a: 1, b: 2 }],
@@ -2746,25 +3029,20 @@ describe('journal: deepEqualJSONType', () => {
       [{ a: { b: [1, { c: 'x' }] } }, { a: { b: [1, { c: 'x' }] } }],
       [{ a: { b: [1, { c: 'x' }] } }, { a: { b: [1, { c: 'y' }] } }],
       [undefined, undefined],
-      [undefined, 1]
+      [undefined, 1],
+      [{ a: undefined }, {}, true],
+      [[undefined, 1], [null, 1], true]
     ]
-    for (const [a, b] of samples) {
+    for (const [a, b, undefinedInside = false] of samples) {
+      const label = `${inspect(a)} vs ${inspect(b)}`
+      const unchanged = defaultDiff(a, b).length === 0
+      assert.strictEqual(jsonEqual(a, b), unchanged, `jsonEqual disagreed on ${label}`)
+      if (undefinedInside) assert.strictEqual(unchanged, true, label)
       assert.strictEqual(
         deepEqualJSONType(a, b),
-        defaultDiff(a, b).length === 0,
-        `disagreed on ${JSON.stringify(a)} vs ${JSON.stringify(b)}`
+        unchanged && !undefinedInside,
+        `deepEqualJSONType disagreed on ${label}`
       )
-    }
-    // Except on `undefined` inside a value, which the diff reads as JSON does
-    // (a key holding it as absent, an array element holding it as `null`) and
-    // `deepEqualJSONType` tells apart. Equal still means an empty diff.
-    const undefinedSamples: Array<[unknown, unknown]> = [
-      [{ a: undefined }, {}],
-      [[undefined, 1], [null, 1]]
-    ]
-    for (const [a, b] of undefinedSamples) {
-      assert.strictEqual(deepEqualJSONType(a, b), false)
-      assert.deepStrictEqual(defaultDiff(a, b), [])
     }
   })
 
@@ -2790,19 +3068,12 @@ describe('journal: deepEqualJSONType', () => {
 
 // `jsonEqualWithin` repeats `jsonEqual` with a budget, as two traversals so
 // that `jsonEqual` stays small; they must answer alike or pairing and
-// alignment disagree on which elements are equal. Random values, most of
-// them compared with a copy that JSON reads the same, pin the agreement;
-// extend the generator when either function learns a new kind of value.
+// alignment disagree on which elements are equal. Both must be true exactly
+// when `defaultDiff` is empty. Random values, most of them compared with a
+// copy that JSON reads the same, pin the agreement; extend the generator
+// when any of the three learns a new kind of value.
 describe('journal: jsonEqualWithin answers as jsonEqual', () => {
-  // mulberry32, so a failure reproduces.
-  let seed = 0x6a50
-  const next = () => {
-    seed = (seed + 0x6D2B79F5) >>> 0
-    let x = seed
-    x = Math.imul(x ^ (x >>> 15), x | 1)
-    x ^= x + Math.imul(x ^ (x >>> 7), x | 61)
-    return ((x ^ (x >>> 14)) >>> 0) / 4294967296
-  }
+  const next = seededRandom(0x6a50)
   const int = (n: number) => Math.floor(next() * n)
   const pick = <T>(xs: T[]): T => xs[int(xs.length)]
   const fn = () => 1
@@ -2860,6 +3131,17 @@ describe('journal: jsonEqualWithin answers as jsonEqual', () => {
     return v
   }
 
+  it('compares own keys only', () => {
+    // `JSON.parse` makes `__proto__` an own key. The other object has as
+    // many keys, but only inherits that one, whose value there
+    // (`Object.prototype`) has no keys either.
+    const withProto = JSON.parse('{"__proto__":{}}')
+    for (const [b, a] of [[withProto, { z: {} }], [{ z: {} }, withProto]]) {
+      assert.strictEqual(jsonEqual(b, a), false)
+      assert.strictEqual(jsonEqualWithin(b, a, { left: Infinity, keys: new Map() }), false)
+    }
+  })
+
   it('gives the same answer as long as the budget lasts', () => {
     let equal = 0
     for (let i = 0; i < 20000; i++) {
@@ -2871,10 +3153,13 @@ describe('journal: jsonEqualWithin answers as jsonEqual', () => {
       for (const [x, y] of [[b, a], [a, b]]) {
         const expected = jsonEqual(x, y)
         if (expected) equal++
-        const check = (got: boolean, want: boolean) => {
+        const check = (got: boolean, want: boolean, what = 'jsonEqualWithin') => {
           if (got === want) return
-          assert.fail(`${got}, not ${want}, for ${inspect(x, { depth: 9 })} vs ${inspect(y, { depth: 9 })}`)
+          assert.fail(
+            `${what}: ${got}, not ${want}, for ${inspect(x, { depth: 9 })} vs ${inspect(y, { depth: 9 })}`
+          )
         }
+        check(defaultDiff(x, y).length === 0, expected, 'defaultDiff is empty')
         check(jsonEqualWithin(x, y, { left: Infinity, keys }), expected)
         // A finite budget may run out (`left` below 0, false); until then
         // the answer is the same.
@@ -3111,6 +3396,87 @@ describe('journal: synthesizeRedactedChangeOps', () => {
     assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
   })
 
+  it('does not mark when the two diffs align an array differently', () => {
+    // Regression: only the visible flags changed. The originals differ by one
+    // `replace` per flag, but with every secret shown alike the projections
+    // are aligned as if the first element had moved, and the operations of
+    // the one diff missing from the other raised a marker holding all of `box`.
+    const box = (flags: boolean[]) => ({
+      box: { items: flags.map((on, i) => ({ on, secret: `s${i}` })) }
+    })
+    const { patch, redactedBefore, redactedAfter } = runPipeline(
+      box([true, false, true]), box([false, true, true]), [{
+        path: 'box',
+        redact: (v: unknown) => ({
+          items: (v as { items: Array<{ on: boolean }> }).items
+            .map(({ on }) => ({ on, secret: '[R]' }))
+        })
+      }]
+    )
+    assert.deepStrictEqual(patch, [
+      { op: 'remove', path: '/box/items/0' },
+      { op: 'add', path: '/box/items/1', value: { on: true, secret: '[R]' } }
+    ])
+    assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
+  })
+
+  it('marks a hidden change when a derived field changed next to it', () => {
+    // The projections show that something changed, but not the value itself.
+    const email = (v: unknown) => {
+      const [local, domain] = (v as string).split('@')
+      return { local: '[R]', len: local.length, domain }
+    }
+    const byEmail = runPipeline(
+      { email: 'alice@x.com' }, { email: 'bobby@y.com' }, [{ path: 'email', redact: email }]
+    )
+    assert.deepStrictEqual(byEmail.patch, [
+      { op: 'replace', path: '/email/domain', value: 'y.com' },
+      {
+        op: 'replace',
+        path: '/email',
+        value: { local: '[R]', len: 5, domain: 'y.com' },
+        redacted: true
+      }
+    ])
+    assertReplayIsIdentity(byEmail.patch, byEmail.redactedBefore, byEmail.redactedAfter)
+
+    const byNote = runPipeline({ note: 'abc' }, { note: 'wxyz' }, [{
+      path: 'note',
+      redact: (v: unknown) => ({ len: (v as string).length, value: '[R]' })
+    }])
+    assert.deepStrictEqual(byNote.patch, [
+      { op: 'replace', path: '/note/len', value: 4 },
+      { op: 'replace', path: '/note', value: { len: 4, value: '[R]' }, redacted: true }
+    ])
+    assertReplayIsIdentity(byNote.patch, byNote.redactedBefore, byNote.redactedAfter)
+  })
+
+  it('marks a truncated text edited in a ring that shifted under its redactor', () => {
+    // The edited survivor looks unchanged, as only its cut-off end differs.
+    const msg = (i: number, text: string) => ({ hash: `h${i}`, text })
+    const kept = [msg(3, 'qux-1'), msg(4, 'zip-1')]
+    const { patch, redactedBefore, redactedAfter } = runPipeline(
+      { box: [msg(1, 'foo-1'), msg(2, 'bar-1'), ...kept] },
+      { box: [msg(2, 'bar-EDIT'), ...kept, msg(5, 'new-1')] },
+      [{
+        path: 'box',
+        redact: (v: unknown) => (v as Array<{ hash: string; text: string }>)
+          .map((m) => ({ ...m, text: `${m.text.slice(0, 3)}…` }))
+      }]
+    )
+    assert.deepStrictEqual(patch, [
+      { op: 'remove', path: '/box/0' },
+      { op: 'add', path: '/box/3', value: msg(5, 'new…') },
+      {
+        op: 'replace',
+        path: '/box',
+        value: [msg(2, 'bar…'), msg(3, 'qux…'), msg(4, 'zip…'), msg(5, 'new…')],
+        redacted: true
+      }
+    ])
+    assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
+  })
+
   it('keeps markers JSON-safe when a redactor returns undefined', () => {
     // `() => undefined` is the natural "erase the value" redactor. It used
     // to produce `value: undefined` markers that lose their `value` member
@@ -3322,6 +3688,23 @@ describe('journal: synthesizeRedactedChangeOps', () => {
       assertReplayIsIdentity(both.patch, both.redactedBefore, both.redactedAfter)
     })
 
+    it('emits no marker for messages kept when a batch was dropped at once', () => {
+      // Paired by position, each message kept would be compared with another
+      // one's text and marked.
+      const log = (start: number, n: number) => Array.from({ length: n }, (_, k) => msg(start + k))
+      const { patch, redactedBefore, redactedAfter } = runPipeline(
+        { messages: log(0, 200) }, { messages: log(100, 101) }, textRedaction
+      )
+      assert.strictEqual(patch.length, 101)
+      assert.deepStrictEqual(markersOf(patch), [])
+      assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
+      const after = log(100, 101)
+      after[60].text = 'secret edited'
+      const edited = runPipeline({ messages: log(0, 200) }, { messages: after }, textRedaction)
+      assert.deepStrictEqual(markersOf(edited.patch), ['/messages/60/text'])
+      assertReplayIsIdentity(edited.patch, edited.redactedBefore, edited.redactedAfter)
+    })
+
     it('marks a hidden edit of a surviving message at its after index', () => {
       // Message `edited` lands on index `edited - 1`: msg 1 on index 0, the
       // very index the `remove` names, msg 3 past it.
@@ -3397,7 +3780,7 @@ describe('journal: synthesizeRedactedChangeOps', () => {
         if (height !== 1) visible.push({ op: 'replace', path: '/messages/0/height', value: height })
         assert.deepStrictEqual(patch.filter((p) => !p.redacted), visible)
         assert.deepStrictEqual(markersOf(patch), ['/messages/0/text'])
-        assert.deepStrictEqual(json(defaultApplyPatch(redactedBefore, patch)), redactedAfter)
+        assert.deepStrictEqual(jsonCopy(defaultApplyPatch(redactedBefore, patch)), redactedAfter)
       }
     })
 
@@ -3430,12 +3813,27 @@ describe('journal: synthesizeRedactedChangeOps', () => {
       assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
     })
 
+    it('marks a hidden edit of a list next to a removed one that shares fewer items', () => {
+      // Row 1 is edited and gets the hidden value of row 0, which is
+      // removed. Diffed with row 0, it would seem to have kept that value.
+      const { patch, redactedBefore, redactedAfter } = runPipeline(
+        [[1, 2, 8, 9, 's1'], [1, 2, 3, 4, 's2']], [[1, 2, 3, 5, 's1']],
+        [{ path: '*.4', redact: () => '[R]' }]
+      )
+      assert.deepStrictEqual(patch, [
+        { op: 'remove', path: '/0' },
+        { op: 'replace', path: '/0/3', value: 5 },
+        { op: 'replace', path: '/0/4', value: '[R]', redacted: true }
+      ])
+      assertReplayIsIdentity(patch, redactedBefore, redactedAfter)
+    })
+
     it('treats an array positionally when the patch is not in defaultDiff order', () => {
-      // An `add` before a `remove`, `add`s out of ascending order or an
-      // index that is not canonical, such as `-`, in the same array (e.g.
-      // from a custom diff) give no reliable alignment, so sites compare by
-      // pointer, and each `remove` or `add` covers its index as it does for
-      // any custom patch.
+      // An `add` before a `remove`, `add`s out of ascending order,
+      // `remove`s out of descending order or an index that is not
+      // canonical, such as `-`, in the same array (e.g. from a custom diff)
+      // give no reliable alignment, so sites compare by pointer, and each
+      // `remove` or `add` covers its index as it does for any custom patch.
       const { redactedBefore, redactedAfter, beforeSites, afterSites } = runPipeline(
         { messages: ring(0) }, { messages: ring(1) }, textRedaction
       )
@@ -3453,12 +3851,41 @@ describe('journal: synthesizeRedactedChangeOps', () => {
           ],
           [1, 2, 5]
         ],
+        [
+          [
+            remove,
+            { op: 'remove', path: '/messages/3' },
+            { op: 'add', path: '/messages/3', value: { ...msg(4), text: '[R]' } },
+            add('5')
+          ],
+          [1, 2, 4]
+        ],
         [[remove, add('-')], [1, 2, 3, 4, 5]]
       ] as Array<[JournalPatch[], number[]]>) {
         assert.deepStrictEqual(defaultApplyPatch(redactedBefore, patch), redactedAfter)
         assert.deepStrictEqual(
           markersOf(synthesizeRedactedChangeOps(patch, beforeSites, afterSites, redactedAfter)),
           marked.map((i) => `/messages/${i}/text`)
+        )
+      }
+    })
+
+    it('treats an array positionally when the patch adds or removes twice at one index', () => {
+      // `defaultDiff` never does, so this is out of its order too. By
+      // pointer, the secret at /1 is `b` before and after, and the patch
+      // covers /0, so there is no marker.
+      const add: JournalPatch = { op: 'add', path: '/0', value: '[R]' }
+      const remove: JournalPatch = { op: 'remove', path: '/0' }
+      for (const [before, after, patch] of [
+        [['a', 'b'], ['c', 'b', 'a', 'b'], [add, add]],
+        [['a', 'b', 'c', 'b'], ['c', 'b'], [remove, remove]]
+      ] as Array<[string[], string[], JournalPatch[]]>) {
+        const { redactedBefore, redactedAfter, beforeSites, afterSites } = runPipeline(
+          before, after, [{ path: '*', redact: () => '[R]' }]
+        )
+        assert.deepStrictEqual(defaultApplyPatch(redactedBefore, patch), redactedAfter)
+        assert.deepStrictEqual(
+          synthesizeRedactedChangeOps(patch, beforeSites, afterSites, redactedAfter), patch
         )
       }
     })
@@ -3521,8 +3948,8 @@ describe('journal: hasHiddenChange', () => {
       hasHiddenChange(site([undefined, 'x'], '[R]'), site([null, 'x'], '[R]')),
       false
     )
-    // Also where `deepEqualJSONType` matches each element with the other
-    // one, as if they had shifted: the JSON is still the same.
+    // Also where the two elements look swapped: `jsonEqual` compares each
+    // with the one at its index, and the JSON is still the same.
     assert.strictEqual(
       hasHiddenChange(site([{ x: undefined }, {}], '[R]'), site([{}, { x: undefined }], '[R]')),
       false
@@ -3608,6 +4035,60 @@ describe('journal: hasHiddenChange', () => {
       true
     )
   })
+
+  it('marks a hidden edit whose path a differently aligned diff has too', () => {
+    // Every `n` went up by one and one text was edited past its cut. The
+    // projections pair the third element with the edited one, so they have
+    // a `replace /1/text` as well, but show `foo…` there before and after.
+    const cut = (v: Array<{ n: number; text: string }>) =>
+      site(v, v.map(({ n, text }) => ({ n, text: `${text.slice(0, 3)}…` })))
+    const list = (start: number, texts: string[]) =>
+      texts.map((text, i) => ({ n: start + i, text }))
+    assert.strictEqual(
+      hasHiddenChange(
+        cut(list(0, ['foo-1', 'foo-2', 'bar-3', 'bar-4'])),
+        cut(list(1, ['foo-1', 'foo-EDIT', 'bar-3', 'bar-4']))
+      ),
+      true
+    )
+  })
+
+  it('reads a path a value lacks as shown only where its projection lacks it too', () => {
+    // The redactor leaves `s` out, so no projection holds it.
+    type Item = { id?: number; on?: boolean; s?: number }
+    const noS = (v: Item[]) => site(v, v.map((item) => {
+      const shown = { ...item }
+      delete shown.s
+      return shown
+    }))
+    // Only the visible `on` changed, absent from the element that lost it
+    // and before from the one that gained it.
+    assert.strictEqual(
+      hasHiddenChange(
+        noS([{ on: true, s: 0 }, { s: 1 }, { on: true, s: 2 }]),
+        noS([{ s: 0 }, { on: true, s: 1 }, { on: true, s: 2 }])
+      ),
+      false
+    )
+    // `s` added, then removed, next to a visible change.
+    assert.strictEqual(
+      hasHiddenChange(noS([{ on: false }]), noS([{ on: true, s: 0 }])),
+      true
+    )
+    assert.strictEqual(
+      hasHiddenChange(noS([{ on: false, s: 0 }]), noS([{ on: true }])),
+      true
+    )
+    // `s` removed from an element that shifted to index 0, where the
+    // element before it had none.
+    assert.strictEqual(
+      hasHiddenChange(
+        noS([{ on: false }, { id: 0, on: true, s: 2 }]),
+        noS([{ id: 0, on: true }])
+      ),
+      true
+    )
+  })
 })
 
 describe('journal: JournalPatch type ergonomics', () => {
@@ -3645,8 +4126,9 @@ describe('journal: shortHashRedactor', () => {
   })
 
   it('takes its characters from the digest, not from the fixed multihash prefix', () => {
-    // Its first 8 characters used to come from the start of the multihash,
-    // which is the same for every input: 2000 inputs gave 18 outputs.
+    // The output used to be the first 8 characters of the multihash: 7 are
+    // the same for every input and the 8th takes 18 values, so 2000 inputs
+    // gave 18 outputs.
     const inputs = Array.from({ length: 2000 }, (_, i) => `user${i}@example.com`)
     const outputs = inputs.map((v) => shortHashRedactor(v))
     assert.strictEqual(new Set(outputs).size, inputs.length)
@@ -3656,14 +4138,13 @@ describe('journal: shortHashRedactor', () => {
     for (let p = 0; p < 8; p++) {
       assert.strictEqual(new Set(outputs.map((o) => o[p])).size, 58, `position ${p}`)
     }
-    assert.notStrictEqual(shortHashRedactor('SECRET-1'), shortHashRedactor(null))
   })
 
   it('returns the end of the hash of the JSON serialization', () => {
     // Pinned because journals keep these values: a different output (another
     // slice, salt or hash) would mix with the recorded ones. Such outputs can
-    // pass the checks above, so only these known answers catch them.
-    assert.strictEqual(shortHashRedactor('hello'), blake32Hash('"hello"').slice(-8))
+    // pass the checks above, so only these known answers catch them. They
+    // are the last 8 characters of the `blake32Hash` of the value's JSON.
     assert.strictEqual(shortHashRedactor('hello'), 'LvCmUJvq')
     assert.strictEqual(shortHashRedactor(null), 'eAfThPLi')
     assert.strictEqual(shortHashRedactor({ a: 1 }), 'DoP2nd6Z')

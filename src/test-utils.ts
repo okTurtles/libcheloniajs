@@ -1,4 +1,5 @@
 import { createCID } from './functions.js'
+import type { JournalPatch } from './types.js'
 
 // Shared test helpers. This is a plain module, not a `*.test.ts` file: the
 // `test` script never runs it directly, and it registers no SBP selectors,
@@ -47,6 +48,20 @@ export const isPending = async (promise: Promise<unknown>): Promise<boolean> => 
   promise.then(() => { pending = false }, () => { pending = false })
   await waitMicrotasks()
   return pending
+}
+
+// A value as it is persisted and reloaded: through JSON
+export const jsonCopy = <T>(v: T): T => JSON.parse(JSON.stringify(v))
+
+// A patch sorted by path and op, to compare it where the order of its
+// operations is unspecified: within one object (see `defaultDiff`). Repeated
+// operations are kept, which applying the patch misses for a `replace`.
+// Applying it checks the order within an array only where it changes the
+// result: check separately that the `remove`s come first.
+export const asMultiset = (patch: unknown): JournalPatch[] => {
+  const key = ({ path, op }: JournalPatch) => `${path} ${op}`
+  return (patch as JournalPatch[]).slice()
+    .sort((x, y) => (key(x) < key(y) ? -1 : key(x) > key(y) ? 1 : 0))
 }
 
 type ConsoleLevel = 'debug' | 'info' | 'log' | 'warn' | 'error'

@@ -71,7 +71,7 @@ function keptKeys (
 // Comparing two objects lists the keys of both, and an alignment may
 // compare an element with hundreds of others: a large object compared with
 // many small ones made it cost the large object's size each time. So once
-// an alignment (see `whileAligning`) compares two objects one of which has
+// an alignment (see `Alignment`) compares two objects one of which has
 // at least `KEY_GAP` keys more than twice the other's, it keeps the keys
 // of each object of `KEY_GAP` keys or more that it lists, until it ends,
 // and lists those once (see `jsonEqualListed`). Short of that, listing
@@ -86,42 +86,18 @@ function keptKeys (
 const KEY_GAP = 64
 
 // What one alignment listed (see `KEY_GAP`): null until it lists keys
-// once, then the keys it keeps, by object.
+// once, then the keys it keeps, by object. `diffArrays` makes one per
+// alignment and passes it to `jsonEqual`, which called otherwise has none.
+// So a diff or `jsonEqual` run during the alignment, by a getter or a
+// Proxy trap it reads, starts afresh as any other call does and cannot
+// change it, and the keys are not used once the alignment returned or threw
+// (a live object may change before the next diff). Within the alignment, a
+// getter adding or deleting keys of an object whose keys it kept goes
+// unseen by its later comparisons of that object: a state is plain JSON
+// (getters with side effects are outside it), and a diff reading a state
+// that changes meanwhile misses some of the changes with or without kept
+// keys.
 export type Alignment = { keys: Map<object, string[]> | null }
-
-// The alignment running, if any (see `whileAligning`).
-let current: Alignment | undefined
-
-// `f()`, run as an alignment comparing with `alignedEqual`, which lists
-// keys once when that pays (see `KEY_GAP`). The state is the alignment's
-// own: `alignedEqual` passes it down as an argument, and `jsonEqual`
-// called otherwise has none. So a diff or `jsonEqual` run during the
-// alignment, by a getter or a Proxy trap it reads, starts afresh as any
-// other call does and cannot change it, and the keys are dropped once the
-// alignment returns or throws (a live object may change before the next
-// diff). Within the alignment, a getter adding or deleting keys of an
-// object whose keys it kept goes unseen by its later comparisons of that
-// object: a state is plain JSON (getters with side effects are outside
-// it), and a diff reading a state that changes meanwhile misses some of
-// the changes with or without kept keys.
-export function whileAligning<T> (f: () => T): T {
-  const outer = current
-  current = { keys: null }
-  try {
-    return f()
-  } finally {
-    current = outer
-  }
-}
-
-// `jsonEqual` for the alignment `whileAligning` runs, with its state. It
-// repeats `jsonEqual`'s first lines rather than calling it: with the extra
-// call, aligning arrays of primitives took up to 25% longer.
-export function alignedEqual (b: unknown, a: unknown): boolean {
-  if (b === a) return true
-  if (b === null || typeof b !== 'object') return deepEqualJSONType(b, a)
-  return jsonEqualContainer(b, a, current)
-}
 
 // `deepEqualJSONType` reading `undefined` as `diffInto` does: a key holding
 // it counts as absent, an array element holding it reads as `null`. So it
@@ -130,14 +106,14 @@ export function alignedEqual (b: unknown, a: unknown): boolean {
 // JSON copy of the previous state, so after an event writes `undefined`
 // the next one's before-state still holds it and its after-state does not,
 // and elements that differ only by it would match nothing (each one then
-// diffed with a neighbour, or removed and added again). `s`: the alignment
-// comparing them, if any (see `whileAligning`).
+// diffed with a neighbour, or removed and added again). `s`: what the
+// alignment comparing them listed, if any (see `Alignment`).
 export function jsonEqual (b: unknown, a: unknown, s?: Alignment): boolean {
   if (b === a) return true
   // Primitives first, and containers in a separate function, so that this
-  // stays small: aligning an array of primitives calls it (or
-  // `alignedEqual`, which repeats it) for each pair it compares, and with
-  // the container checks inline that cost about 25%.
+  // stays small: aligning an array of primitives calls it for each pair of
+  // unequal ones it compares, and with the container checks inline that
+  // cost about 25%.
   if (b === null || typeof b !== 'object') return deepEqualJSONType(b, a)
   return jsonEqualContainer(b, a, s)
 }

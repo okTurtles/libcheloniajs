@@ -22,6 +22,7 @@ import {
   defaultJournalConfig,
   shortHashRedactor
 } from './journal.js'
+import { asMultiset, jsonCopy } from './test-utils.js'
 import type { ChelContractState, ChelRootState, JournalConfig, JournalEntry, JournalPatch } from './types.js'
 
 type FakeMessage = {
@@ -110,6 +111,11 @@ const record = (
 const getEntries = (contractID: string): JournalEntry[] | undefined => {
   const j = sbp('chelonia/journal/get', contractID) as { entries: JournalEntry[] } | undefined
   return j?.entries
+}
+
+// Persists the journal and reloads it: swaps in its JSON round trip.
+const reloadJournal = (contractID: string) => {
+  rootState().contracts[contractID]._journal = { entries: jsonCopy(getEntries(contractID)!) }
 }
 
 // Run `fn` with `console.warn` silenced. Several paths under test warn by
@@ -416,13 +422,7 @@ describe('journal: integration via SBP selectors', () => {
         value: REDACTION_NON_JSON_SAFE_SENTINEL,
         redacted: true
       }])
-      // Simulate persist + reload: swap in a JSON round-trip of the
-      // journal and reconstruct from it.
-      const persisted = JSON.parse(JSON.stringify(entries)) as JournalEntry[]
-      const meta = rootState().contracts[cid] as unknown as {
-        _journal?: { entries: JournalEntry[] };
-      }
-      meta._journal = { entries: persisted }
+      reloadJournal(cid)
       assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), {
         _vm: {
           authorizedKeys: {
@@ -451,11 +451,7 @@ describe('journal: integration via SBP selectors', () => {
     record(cid, 'h2', 2, s1, s2)
     const expected = JSON.parse(JSON.stringify(s2))
     assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
-    const persisted = JSON.parse(JSON.stringify(getEntries(cid))) as JournalEntry[]
-    const meta = rootState().contracts[cid] as unknown as {
-      _journal?: { entries: JournalEntry[] };
-    }
-    meta._journal = { entries: persisted }
+    reloadJournal(cid)
     assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
   })
 
@@ -466,7 +462,6 @@ describe('journal: integration via SBP selectors', () => {
     // the result, so that result is compared as JSON.
     const cid = 'cid-undefined-in-snapshot'
     ensureContractMeta(cid)
-    const json = (v: unknown): unknown => JSON.parse(JSON.stringify(v))
     const state = (list: unknown[], meta: Record<string, unknown>) =>
       ({ _vm: { authorizedKeys: {} }, list, meta } as unknown as ChelContractState)
     const s0 = state([undefined, 0, undefined], { a: 1, b: undefined })
@@ -475,12 +470,9 @@ describe('journal: integration via SBP selectors', () => {
     record(cid, 'h0', 0, undefined, s0)
     record(cid, 'h1', 1, s0, s1)
     assert.deepStrictEqual(getEntries(cid)!.map((e) => e.kind), ['snapshot', 'patch'])
-    const expected = json(s1)
-    assert.deepStrictEqual(json(sbp('chelonia/journal/reconstruct', cid)), expected)
-    const meta = rootState().contracts[cid] as unknown as {
-      _journal?: { entries: JournalEntry[] };
-    }
-    meta._journal = { entries: json(getEntries(cid)) as JournalEntry[] }
+    const expected = jsonCopy(s1)
+    assert.deepStrictEqual(jsonCopy(sbp('chelonia/journal/reconstruct', cid)), expected)
+    reloadJournal(cid)
     assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
   })
 
@@ -506,7 +498,6 @@ describe('journal: integration via SBP selectors', () => {
     })
     const cid = 'cid-redact-undefined-state'
     ensureContractMeta(cid)
-    const json = (v: unknown) => JSON.parse(JSON.stringify(v)) as Record<string, unknown>
     const state = (s: Record<string, unknown>) => s as unknown as ChelContractState
     const s0 = state({
       _vm: { authorizedKeys: {} },
@@ -516,14 +507,14 @@ describe('journal: integration via SBP selectors', () => {
       hashes: ['SECRET-5', 'SECRET-6']
     })
     const s1 = state({
-      ...json(s0),
+      ...jsonCopy(s0),
       sec: { secret: undefined },
       meta: { a: 'SECRET-2', b: undefined },
       tags: [undefined, 'SECRET-4'],
       hashes: [undefined, 'SECRET-6']
     })
-    const s2 = state(json(s1))
-    const s3 = state({ ...json(s2), sec: { secret: 'SECRET-7' } })
+    const s2 = state(jsonCopy(s1))
+    const s3 = state({ ...jsonCopy(s2), sec: { secret: 'SECRET-7' } })
     record(cid, 'h0', 0, undefined, s0)
     record(cid, 'h1', 1, s0, s1)
     record(cid, 'h2', 2, s1, s2)
@@ -535,7 +526,7 @@ describe('journal: integration via SBP selectors', () => {
     const split = (p: JournalPatch[]) => {
       const first = p.findIndex((o) => o.redacted)
       return [
-        p.filter((o) => !o.redacted).map((o) => JSON.stringify(o)).sort(),
+        asMultiset(p.filter((o) => !o.redacted)),
         first < 0 ? [] : p.slice(first)
       ]
     }
@@ -557,10 +548,7 @@ describe('journal: integration via SBP selectors', () => {
       hashes: [shortHashRedactor(null), shortHashRedactor('SECRET-6')]
     }
     assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
-    const meta = rootState().contracts[cid] as unknown as {
-      _journal?: { entries: JournalEntry[] };
-    }
-    meta._journal = { entries: JSON.parse(JSON.stringify(getEntries(cid))) }
+    reloadJournal(cid)
     assert.deepStrictEqual(sbp('chelonia/journal/reconstruct', cid), expected)
   })
 
