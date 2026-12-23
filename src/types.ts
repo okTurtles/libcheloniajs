@@ -239,7 +239,11 @@ export type JournalEntry =
 // `redact` is invoked with the value found at the path, a disposable copy
 // of the resolved segments, and the contract's name/type (e.g.
 // `gi.contracts/group`) so a shared redactor can branch on which contract
-// the value belongs to. It MUST be pure, MUST NOT mutate its arguments,
+// the value belongs to. The location is read as JSON has it, since the next
+// event sees the state through a JSON round trip: a key holding
+// `undefined` is skipped, and an array element holding it is passed as
+// `null`. A container is passed as the state holds it, `undefined` inside
+// it included. `redact` MUST be pure, MUST NOT mutate its arguments,
 // and MUST return a JSON-safe replacement (null / string / boolean /
 // finite number / arrays / plain objects thereof): the journal is
 // persisted as plain JSON. Non-JSON-safe results are substituted with a
@@ -256,12 +260,17 @@ export type JournalConfig = {
   // true). Otherwise only listed contractIDs are journaled.
   contractIDs?: string[];
   redactions?: JournalRedaction[];
-  // When true (the default), a change to a value whose redacted projection
-  // is constant is still recorded, as an identity `replace` carrying
-  // `redacted: true`. Without it such changes are invisible in the journal
-  // and indistinguishable from an event that did nothing. Set to false to
-  // emit only the minimal diff (e.g. when a custom `diff` / `applyPatch`
-  // pair does not use RFC-6901 pointers).
+  // Defaults to true only while `diff` and `applyPatch` are the built-ins
+  // (false otherwise); an explicit boolean always wins. When on, a change to
+  // a value whose redacted projection is constant is still recorded, as an
+  // identity `replace` carrying `redacted: true`; without it such a change
+  // is indistinguishable from an event that did nothing. With a custom
+  // `diff`, the markers assume `defaultDiff`'s operation order: per array,
+  // `remove`s first in descending index order, then `add`s ascending, with
+  // operations inside its elements after its `remove`s, at after-array
+  // indices. Arrays whose `add`s / `remove`s break it are compared index by
+  // index; nested operations that break it can give wrong or missing markers
+  // (see docs/journal.md, "How arrays are diffed").
   markRedactedChanges?: boolean;
   diff?: (before: unknown, after: unknown) => JournalPatch[];
   applyPatch?: (state: unknown, patches: JournalPatch[]) => unknown;

@@ -123,6 +123,7 @@ src/
 ├── constants.ts          # INVITE_STATUS enum
 ├── persistent-actions.ts # PersistentAction queue with retry
 ├── journal.ts            # Per-contract state-change journal (diff + snapshots)
+├── journal-equal.ts      # JSON equality for the journal's diff: jsonEqual + budgeted copy (internal)
 ├── kv.ts                 # KV slots — declarative typed key/value store API
 ├── kv-runtime.ts         # KV runtime maps: created by _init, replaced by reset (internal)
 ├── presets.ts            # Server preset for configuring Chelonia
