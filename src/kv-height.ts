@@ -8,8 +8,7 @@ import { CONTRACT_IS_SYNCING } from './events.js'
 import { clampTimerDelay, unrefTimer } from './timer-utils.js'
 import type {
   CheloniaContext,
-  KvHeightAheadCause,
-  KvHeightListener
+  KvHeightAheadCause
 } from './types.js'
 import { abortReason } from './utils.js'
 
@@ -135,6 +134,11 @@ export const sessionSignal = (
 ): ComposedAbortSignal => signal
   ? composeSignals([ctx.abortController.signal, signal])
   : ctx.abortController.signal
+
+/**
+ * `fire` is called once the local contract commits `minHeight` or later. Internal.
+ */
+export type KvHeightListener = { minHeight: number; fire: () => void }
 
 type HeightListeners = Set<KvHeightListener>
 

@@ -12,6 +12,7 @@ import type {
   KV_UPDATE_REASON,
   KvNoop
 } from './kv-constants.js'
+import type { KvHeightListener } from './kv-height.js'
 
 export type JSONType = null | string | number | boolean | JSONObject | JSONArray;
 export interface JSONObject {
@@ -303,11 +304,6 @@ export type KvUpdateCtx = {
   // Mirror value before this update; `undefined` on first load.
   previousValue: JSONType | undefined;
 };
-
-/**
- * `fire` is called once the local contract commits `minHeight` or later. Internal.
- */
-export type KvHeightListener = { minHeight: number; fire: () => void };
 
 // Public subset of the internal `SlotDefinition`. Accepted by
 // `chelonia/kv/defineSlot`. See KV-REVAMPED.md §4.1.
