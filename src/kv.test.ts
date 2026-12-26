@@ -3896,7 +3896,7 @@ describe('KV slot API', () => {
     stubSet = async (_cID, _key, _data, opts) => {
       setCalls++
       if (setCalls === 1) {
-        // Server returns a 409 whose `currentData` getter throws on
+        // Server returns a 412 whose `currentData` getter throws on
         // decode. The clear onconflict must swallow it and still write
         // `null` (the clear sentinel).
         returnedFromConflict = await opts.onconflict!(Object.defineProperty(

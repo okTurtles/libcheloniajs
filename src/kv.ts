@@ -2425,14 +2425,19 @@ export default (sbp('sbp/selectors/register', {
   //                                  `schema.parse`. Original Zod
   //                                  error attached on `.cause`.
   //   - `ChelErrorKvConflict`      — `maxAttempts` exhausted on
-  //                                  real 409/412 contention.
+  //                                  real 412 contention, or the
+  //                                  conflict value isn't JSON.
   //                                  `.cause` describes the last
   //                                  `412` (§3.4).
   //   - `AbortError`               — `signal` aborted. Mirror is
   //                                  unchanged; no event fires.
   //   - other errors propagated verbatim from `chelonia/kv/set` (called
-  //     directly inside the per-contract queue; not via `queuedSet`) for
-  //     non-409/412 HTTP failures (5xx, offline). `status` is NOT flipped
+  //     directly inside the per-contract queue; not via `queuedSet`):
+  //     `ChelErrorKvHeightAhead` (the contract didn't reach the height
+  //     that the server or its value needs in time, or the server
+  //     rejected every re-sign), `ChelErrorKvHeightMalformed` (the server
+  //     value's height stamp is invalid; both §3.4) and other HTTP
+  //     failures (5xx, offline). `status` is NOT flipped
   //     to `'error'` (that state is reserved for load failures — §4.9).
   'chelonia/kv/update': async function (
     this: CheloniaContext,
